@@ -1,0 +1,13 @@
+{
+  "name": "check_status",
+  "description": "Inspect active production requests, Muse jobs, and blockers via scripts/workspace_sync.py status.",
+  "command": "python3",
+  "args": [
+    "<REPO_PATH>/scripts/workspace_sync.py",
+    "status"
+  ],
+  "cwd": "<REPO_PATH>",
+  "timeout_seconds": 60,
+  "env_file": "<REPO_PATH>/.env",
+  "parameters": {}
+}

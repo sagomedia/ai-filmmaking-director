@@ -1,0 +1,19 @@
+{
+  "name": "run_director",
+  "description": "Invoke unmodified Antigravity CLI (agy -p) inside the ai-filmmaking-director repository to process a queued production request or shot prompt.",
+  "command": "agy",
+  "args": [
+    "-p",
+    "{prompt}"
+  ],
+  "cwd": "<REPO_PATH>",
+  "timeout_seconds": 900,
+  "env_file": "<REPO_PATH>/.env",
+  "parameters": {
+    "prompt": {
+      "type": "string",
+      "required": true,
+      "description": "Self-contained prompt passed directly to `agy -p`."
+    }
+  }
+}

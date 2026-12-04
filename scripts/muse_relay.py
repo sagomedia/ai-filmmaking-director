@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Stateless browser handoff compiler and multi-transport relay for Meta Muse.
+
+Supports direct script execution (`python3 scripts/muse_relay.py ...`) and
+package imports (`from scripts import muse_relay`).
+
+Transports (in default fallback order):
+  1. muse-gadget — Local Linux `musegadget` daemon CLI + UNIX socket
+  2. webhook     — Authenticated HTTP POST JSON to `muse_bridge.py`
+  3. sheet       — `Jobs` tab writer callback or configured sheet backend
+  4. manual      — Always-available Markdown Handoff Card on local disk
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+try:
+    from scripts import preflight_lint
+except ImportError:
+    import preflight_lint  # type: ignore[no-redef]
+
+
+TOOL_URLS: dict[str, str] = {
+    "google_flow": "https://flow.google.com",
+    "flow": "https://flow.google.com",
+    "google_ai_studio": "https://aistudio.google.com",
+    "ai_studio": "https://aistudio.google.com",
+    "google_flow_music": "https://flowmusic.app",
+    "flow_music": "https://flowmusic.app",
+    "lyria": "https://flowmusic.app",
+}
+
+DEFAULT_TRANSPORTS: list[str] = ["muse-gadget", "webhook", "sheet", "manual"]
+DEFAULT_MUSEGADGET_SOCK = "/run/musegadget/musegadget.sock"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_slug(value: str, default: str = "item") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "").strip()).strip("._-")
+    return cleaned or default
+
+
+def _format_references(references: object) -> list[str]:
+    if not references:
+        return []
+    lines: list[str] = []
+    if isinstance(references, dict):
+        for slot, val in references.items():
+            if isinstance(val, dict):
+                fname = val.get("filename") or val.get("name") or val.get("path") or str(val)
+                firewall = val.get("firewall") or val.get("role") or val.get("ignore") or ""
+                url = val.get("url") or val.get("file_url") or val.get("file_id") or ""
+                extra = f" (Drive: {url})" if url else ""
+                fw = f" — {firewall}" if firewall else ""
+                lines.append(f"   - Slot `{slot}`: `{fname}`{extra}{fw}")
+            else:
+                lines.append(f"   - Slot `{slot}`: `{val}`")
+        return lines
+
+    if isinstance(references, list):
+        for idx, item in enumerate(references, start=1):
+            if isinstance(item, dict):
+                slot = item.get("slot") or item.get("type") or f"Ref {idx}"
+                fname = item.get("filename") or item.get("name") or item.get("path") or f"ref_{idx}"
+                url = item.get("url") or item.get("file_url") or item.get("file_id") or ""
+                role = item.get("firewall") or item.get("role") or ""
+                ignore = item.get("ignore") or ""
+                details = "; ".join(part for part in [role, f"ignore {ignore}" if ignore else ""] if part)
+                extra = f" (Drive: {url})" if url else ""
+                fw = f" — {details}" if details else ""
+                lines.append(f"   - {slot}: `{fname}`{extra}{fw}")
+            else:
+                lines.append(f"   - Ref {idx}: {item}")
+        return lines
+
+    lines.append(f"   - {references}")
+    return lines
+
+
+def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
+    """Compile a self-contained, 8-step stateless browser instruction for Meta Muse."""
+    tool_raw = str(packet.get("tool") or "google_flow").strip()
+    tool_key = tool_raw.lower()
+    fallback_url = str(packet.get("tool_url") or packet.get("url") or "").strip()
+    target_url = TOOL_URLS.get(tool_key) or fallback_url or "https://flow.google.com"
+
+    model = str(packet.get("model") or "Omni 1.2 Flash").strip()
+    mode = str(packet.get("mode") or "").strip()
+    stage = str(packet.get("stage") or "").strip()
+    outputs = int(packet.get("outputs", 1) or 1)
+    aspect = str(packet.get("aspect_ratio") or packet.get("aspect") or "").strip()
+    duration = packet.get("duration_s") if packet.get("duration_s") is not None else packet.get("duration")
+    resolution = str(packet.get("resolution") or packet.get("res") or "").strip()
+    source_res = str(packet.get("source_res") or "").strip()
+    upscale_to = str(packet.get("upscale_to") or packet.get("upscale") or "").strip()
+    source_clip = str(
+        packet.get("source_clip")
+        or packet.get("source_file")
+        or packet.get("source_file_url")
+        or packet.get("source_file_id")
+        or ""
+    ).strip()
+
+    settings_parts: list[str] = [f"Model = {model}"]
+    if mode:
+        settings_parts.append(f"Mode = {mode}")
+    if stage:
+        settings_parts.append(f"Stage = {stage}")
+    settings_parts.append(f"Outputs = x{outputs}")
+    if aspect:
+        settings_parts.append(f"Aspect Ratio = {aspect}")
+    if duration is not None and str(duration) != "":
+        settings_parts.append(f"Duration = {duration}s")
+    if source_res and stage == "video_upscale":
+        settings_parts.append(f"Source Resolution = {source_res}")
+    if resolution:
+        settings_parts.append(f"Resolution = {resolution}")
+    if upscale_to and upscale_to.lower() != "none":
+        settings_parts.append(f"Upscale Target = {upscale_to}")
+    if source_clip:
+        settings_parts.append(f"Source Clip = {source_clip}")
+
+    # Voice / music toggles
+    voice = str(packet.get("voice") or "").strip()
+    if voice:
+        settings_parts.append(f"Voice = {voice}")
+    speech_meta = packet.get("speech_metadata") if isinstance(packet.get("speech_metadata"), dict) else {}
+    speech_style = str(packet.get("speech_style") or packet.get("style") or speech_meta.get("style") or "").strip()
+    if speech_style:
+        settings_parts.append(f"speech_metadata.style = {speech_style}")
+
+    if tool_key in {"google_flow_music", "flow_music", "lyria"} or "instrumental" in packet:
+        allow_vocals = bool(packet.get("allow_vocals", False))
+        instrumental = packet.get("instrumental")
+        if instrumental is None and not allow_vocals:
+            instrumental = True
+        if instrumental is not None:
+            settings_parts.append(f"Instrumental: {'ON' if instrumental else 'OFF'}")
+        remix = packet.get("allow_community_remix")
+        if remix is None:
+            remix = False
+        settings_parts.append(f"Allow community remix: {'ON' if remix else 'OFF'}")
+    elif "allow_community_remix" in packet:
+        remix = bool(packet["allow_community_remix"])
+        settings_parts.append(f"Allow community remix: {'ON' if remix else 'OFF'}")
+
+    extra_toggles = packet.get("toggles")
+    if isinstance(extra_toggles, dict):
+        for k, v in extra_toggles.items():
+            if isinstance(v, bool):
+                settings_parts.append(f"{k}: {'ON' if v else 'OFF'}")
+            else:
+                settings_parts.append(f"{k}: {v}")
+    elif isinstance(extra_toggles, list):
+        for item in extra_toggles:
+            settings_parts.append(str(item))
+
+    ref_lines = _format_references(packet.get("references"))
+    if ref_lines:
+        step3 = "3. Attach exact references with firewalls (attach ONLY these files and obey every firewall note):\n" + "\n".join(ref_lines)
+    else:
+        step3 = "3. Verify no unintended references are attached (no reference attachments required for this step)."
+
+    prompt_text = str(packet.get("prompt") or packet.get("text") or "").strip()
+    target_filename = str(packet.get("target_filename") or "output.mp4").strip()
+    dest_folder = (
+        upload_folder_url.strip()
+        or str(packet.get("upload_folder_url") or "").strip()
+        or "assigned Google Drive project folder"
+    )
+    job_id = str(packet.get("job_id") or "").strip()
+    job_label = f" (Job `{job_id}`)" if job_id else ""
+
+    lines = [
+        f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).",
+        "2. Select exact model, mode, and settings (confirm `Outputs = x1` before generating): " + " | ".join(settings_parts) + ".",
+        step3,
+        "4. Paste the prompt VERBATIM below — DO NOT REWRITE, paraphrase, shorten, or add extra words:\n"
+        f"```text\n{prompt_text}\n```",
+        "5. Click Generate and wait until rendering/generation finishes 100%.",
+        f"6. Download the finished output and save/rename it to exact filename `{target_filename}`.",
+        f"7. Upload `{target_filename}` to `{dest_folder}` and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+        "8. HARD STOP RULE: If you hit a login prompt, 2FA challenge, CAPTCHA/anti-bot verification, daily/monthly quota limit, missing Drive reference file, or missing/changed UI button, STOP immediately and reply `BLOCKED: <CODE> — <reason>` (codes: `AUTH_REQUIRED`, `CAPTCHA_GATE`, `QUOTA_EXHAUSTED`, `MISSING_ASSET`, `UI_DRIFT`, `TIMEOUT`). Never attempt to bypass security, login, 2FA, or CAPTCHA gates.",
+    ]
+    return "\n".join(lines)
+
+
+class MuseGadgetTransport:
+    name = "muse-gadget"
+
+    def health_check(self, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+        effective = env if env is not None else os.environ
+        if shutil.which("musegadget") is None:
+            return False, "musegadget binary not found on PATH"
+        sock_path = effective.get("MUSEGADGET_SOCK", DEFAULT_MUSEGADGET_SOCK) or DEFAULT_MUSEGADGET_SOCK
+        if not Path(sock_path).exists():
+            return False, f"musegadget socket not found at {sock_path}"
+        return True, f"musegadget binary and socket ready ({sock_path})"
+
+    def send(
+        self,
+        instruction: str,
+        packet: dict | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> dict:
+        cmd = ["musegadget", "send-user-msg", instruction]
+        if env is None:
+            proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        else:
+            merged = dict(os.environ)
+            merged.update(env)
+            proc = subprocess.run(cmd, check=True, capture_output=True, text=True, env=merged)
+        return {
+            "transport": self.name,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+
+class WebhookTransport:
+    name = "webhook"
+
+    def health_check(self, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+        effective = env if env is not None else os.environ
+        url = (effective.get("MUSE_BRIDGE_URL") or "").strip()
+        token = (effective.get("MUSE_BRIDGE_TOKEN") or "").strip()
+        if not url:
+            return False, "MUSE_BRIDGE_URL is not set"
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return False, f"MUSE_BRIDGE_URL must start with http:// or https:// (got {url!r})"
+        if not token:
+            return False, "MUSE_BRIDGE_TOKEN is not set"
+        return True, f"webhook configured ({url.rstrip('/')}/jobs)"
+
+    def send(
+        self,
+        instruction: str,
+        packet: dict,
+        *,
+        upload_folder_url: str = "",
+        env: Mapping[str, str] | None = None,
+        timeout: float = 15.0,
+        **_: object,
+    ) -> dict:
+        effective = env if env is not None else os.environ
+        url = (effective.get("MUSE_BRIDGE_URL") or "").strip().rstrip("/")
+        token = (effective.get("MUSE_BRIDGE_TOKEN") or "").strip()
+        if not url or not token:
+            raise RuntimeError("MUSE_BRIDGE_URL and MUSE_BRIDGE_TOKEN are required for webhook transport.")
+
+        endpoint = f"{url}/jobs"
+        payload = {
+            "packet": packet,
+            "instruction": instruction,
+            "upload_folder_url": upload_folder_url or str(packet.get("upload_folder_url") or ""),
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            body = json.loads(raw) if raw.strip() else {}
+            return {
+                "transport": self.name,
+                "status_code": resp.status,
+                "response": body,
+            }
+
+
+class SheetBusTransport:
+    name = "sheet"
+
+    def __init__(self, sheet_writer: Callable[[dict], object] | None = None) -> None:
+        self.sheet_writer = sheet_writer
+
+    def health_check(
+        self,
+        env: Mapping[str, str] | None = None,
+        sheet_writer: Callable[[dict], object] | None = None,
+    ) -> tuple[bool, str]:
+        effective = env if env is not None else os.environ
+        writer = sheet_writer if sheet_writer is not None else self.sheet_writer
+        backend = (effective.get("DIRECTOR_SHEET_BACKEND") or "").strip()
+        if callable(writer):
+            return True, "sheet_writer callable provided"
+        if backend:
+            return True, f"DIRECTOR_SHEET_BACKEND={backend} configured"
+        return False, "Neither sheet_writer callable nor DIRECTOR_SHEET_BACKEND is configured"
+
+    def send(
+        self,
+        instruction: str,
+        packet: dict,
+        *,
+        upload_folder_url: str = "",
+        sheet_writer: Callable[[dict], object] | None = None,
+        env: Mapping[str, str] | None = None,
+        state_dir: Path | None = None,
+        **_: object,
+    ) -> dict:
+        effective = env if env is not None else os.environ
+        writer = sheet_writer if sheet_writer is not None else self.sheet_writer
+        request_id = str(packet.get("request_id") or "REQ-DEFAULT")
+        shot_id = str(packet.get("shot_id") or "S01")
+        stage = str(packet.get("stage") or packet.get("step") or "video_draft")
+        attempt = int(packet.get("attempt") or 1)
+        job_id = str(packet.get("job_id") or f"{request_id}_{shot_id}_{stage}_a{attempt}")
+
+        job_record = {
+            "job_id": job_id,
+            "request_id": request_id,
+            "shot_id": shot_id,
+            "step": stage,
+            "attempt": attempt,
+            "transport": self.name,
+            "status": "READY_FOR_MUSE",
+            "target_filename": str(packet.get("target_filename") or ""),
+            "upload_folder_url": upload_folder_url or str(packet.get("upload_folder_url") or ""),
+            "exact_muse_instruction": instruction,
+            "packet_json": json.dumps(packet, ensure_ascii=False),
+            "returned_file_id": "",
+            "returned_file_url": "",
+            "credits_est": packet.get("credits_est", ""),
+            "verifier_verdict": "",
+            "failed_rules": "",
+            "blocker_code": "",
+            "blocker_reason": "",
+            "updated_at": _utc_now_iso(),
+        }
+
+        writer_result = None
+        if callable(writer):
+            writer_result = writer(job_record)
+        elif state_dir is not None:
+            outbox_dir = Path(state_dir) / "sheet_outbox"
+            outbox_dir.mkdir(parents=True, exist_ok=True)
+            out_file = outbox_dir / f"{_safe_slug(job_id, 'job')}.json"
+            out_file.write_text(json.dumps(job_record, indent=2), encoding="utf-8")
+            writer_result = str(out_file)
+
+        return {
+            "transport": self.name,
+            "job_record": job_record,
+            "writer_result": writer_result,
+            "backend": (effective.get("DIRECTOR_SHEET_BACKEND") or "").strip(),
+        }
+
+
+class ManualTransport:
+    name = "manual"
+
+    def health_check(self, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+        return True, "manual handoff card fallback is always available"
+
+    def send(
+        self,
+        instruction: str,
+        packet: dict,
+        *,
+        upload_folder_url: str = "",
+        state_dir: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> dict:
+        effective = env if env is not None else os.environ
+        base_dir = Path(state_dir) if state_dir is not None else Path(effective.get("DIRECTOR_STATE_DIR") or ".director_state")
+        request_id = _safe_slug(str(packet.get("request_id") or "REQ-DEFAULT"), "REQ-DEFAULT")
+        shot_id = str(packet.get("shot_id") or "S01")
+        stage = str(packet.get("stage") or "video_draft")
+        attempt = int(packet.get("attempt") or 1)
+        job_id = _safe_slug(str(packet.get("job_id") or f"{request_id}_{shot_id}_{stage}_a{attempt}"), "JOB-001")
+
+        cards_dir = base_dir / request_id / "cards"
+        cards_dir.mkdir(parents=True, exist_ok=True)
+        card_path = cards_dir / f"{job_id}.md"
+
+        target_filename = str(packet.get("target_filename") or "output.mp4")
+        dest_folder = upload_folder_url or str(packet.get("upload_folder_url") or "")
+        card_md = (
+            f"# Muse Handoff Card — {job_id}\n\n"
+            f"- **Request ID:** `{request_id}`\n"
+            f"- **Shot ID:** `{shot_id}`\n"
+            f"- **Tool / Model:** `{packet.get('tool', 'google_flow')}` / `{packet.get('model', 'Omni 1.2 Flash')}`\n"
+            f"- **Target Filename:** `{target_filename}`\n"
+            f"- **Upload Folder:** `{dest_folder or '(project Drive folder)'}`\n"
+            f"- **Generated At:** `{_utc_now_iso()}`\n\n"
+            f"## Exact Stateless Muse Instructions\n\n"
+            f"{instruction}\n"
+        )
+        card_path.write_text(card_md, encoding="utf-8")
+        return {
+            "transport": self.name,
+            "card_path": str(card_path),
+        }
+
+
+def _build_transport_map(sheet_writer: Callable[[dict], object] | None = None) -> dict[str, object]:
+    return {
+        "muse-gadget": MuseGadgetTransport(),
+        "webhook": WebhookTransport(),
+        "sheet": SheetBusTransport(sheet_writer=sheet_writer),
+        "manual": ManualTransport(),
+    }
+
+
+def dispatch_job(
+    packet: dict,
+    *,
+    upload_folder_url: str = "",
+    transports: list[str] | None = None,
+    state_dir: Path | None = None,
+    sheet_writer: Callable[[dict], object] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict:
+    """Run preflight_lint on `packet` and dispatch via the first healthy transport."""
+    effective_env = env if env is not None else os.environ
+    lint = preflight_lint.lint_packet(packet)
+    if lint.get("verdict") != "PASS":
+        return {
+            "dispatched": False,
+            "status": "BLOCKED",
+            "blocker_code": "LINT_ERROR",
+            "lint": lint,
+            "skipped": {},
+        }
+
+    instruction = compile_muse_instruction(packet, upload_folder_url=upload_folder_url)
+    if transports is not None:
+        order = list(transports)
+    else:
+        env_transports = (effective_env.get("DIRECTOR_MUSE_TRANSPORTS") or "").strip()
+        order = [t.strip() for t in env_transports.split(",") if t.strip()] if env_transports else list(DEFAULT_TRANSPORTS)
+
+    registry = _build_transport_map(sheet_writer=sheet_writer)
+    skipped: dict[str, str] = {}
+    last_error = ""
+
+    for name in order:
+        transport = registry.get(name)
+        if transport is None:
+            skipped[name] = f"Unknown transport '{name}'"
+            continue
+
+        if name == "sheet":
+            healthy, reason = transport.health_check(env=effective_env, sheet_writer=sheet_writer)  # type: ignore[attr-defined]
+        else:
+            healthy, reason = transport.health_check(env=effective_env)  # type: ignore[attr-defined]
+
+        if not healthy:
+            skipped[name] = reason
+            continue
+
+        try:
+            send_result = transport.send(  # type: ignore[attr-defined]
+                instruction,
+                packet,
+                upload_folder_url=upload_folder_url,
+                state_dir=state_dir,
+                sheet_writer=sheet_writer,
+                env=effective_env,
+            )
+            return {
+                "dispatched": True,
+                "transport_used": name,
+                "status": "READY_FOR_MUSE",
+                "instruction": instruction,
+                "card_path": send_result.get("card_path"),
+                "skipped": skipped,
+                "lint": lint,
+                "transport_result": send_result,
+            }
+        except (OSError, subprocess.SubprocessError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+            last_error = str(exc)
+            skipped[name] = f"send failed: {last_error}"
+
+    return {
+        "dispatched": False,
+        "status": "BLOCKED",
+        "blocker_code": "TIMEOUT",
+        "error": last_error or "No healthy transport available",
+        "skipped": skipped,
+        "lint": lint,
+    }
+
+
+def _load_json_arg(path_str: str) -> dict:
+    if path_str == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(path_str).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Packet JSON must be an object.")
+    return data
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Compile stateless Muse instructions and dispatch packets across transports.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_comp = sub.add_parser("compile", help="Compile a job packet into 8-step stateless Muse instructions.")
+    p_comp.add_argument("--packet", required=True, help="Path to packet JSON file or '-' for stdin.")
+    p_comp.add_argument("--upload-folder-url", default="", help="Optional Google Drive upload folder URL.")
+    p_comp.add_argument("--json", action="store_true", help="Output JSON object instead of plain text.")
+
+    p_disp = sub.add_parser("dispatch", help="Lint and dispatch a job packet via the first healthy transport.")
+    p_disp.add_argument("--packet", required=True, help="Path to packet JSON file or '-' for stdin.")
+    p_disp.add_argument("--upload-folder-url", default="", help="Optional Google Drive upload folder URL.")
+    p_disp.add_argument("--transports", default="", help="Comma-separated transport override (default: muse-gadget,webhook,sheet,manual).")
+    p_disp.add_argument("--state-dir", type=Path, default=Path(".director_state"), help="State directory for manual cards.")
+
+    p_hlth = sub.add_parser("health", help="Check health of all configured Muse transports.")
+    p_hlth.add_argument("--transports", default="", help="Comma-separated list of transports to inspect.")
+    p_hlth.add_argument("--state-dir", type=Path, default=Path(".director_state"))
+
+    args = parser.parse_args(argv)
+    if args.cmd == "compile":
+        packet = _load_json_arg(args.packet)
+        instruction = compile_muse_instruction(packet, upload_folder_url=args.upload_folder_url)
+        if args.json:
+            print(json.dumps({"instruction": instruction}, indent=2))
+        else:
+            print(instruction)
+        return 0
+
+    if args.cmd == "dispatch":
+        packet = _load_json_arg(args.packet)
+        t_list = [t.strip() for t in args.transports.split(",") if t.strip()] if args.transports else None
+        res = dispatch_job(
+            packet,
+            upload_folder_url=args.upload_folder_url,
+            transports=t_list,
+            state_dir=args.state_dir,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("dispatched") else 1
+
+    if args.cmd == "health":
+        t_list = [t.strip() for t in args.transports.split(",") if t.strip()] if args.transports else list(DEFAULT_TRANSPORTS)
+        registry = _build_transport_map()
+        report: dict[str, dict[str, object]] = {}
+        for name in t_list:
+            tr = registry.get(name)
+            if tr is None:
+                report[name] = {"healthy": False, "reason": f"Unknown transport '{name}'"}
+                continue
+            ok, reason = tr.health_check(env=os.environ)  # type: ignore[attr-defined]
+            report[name] = {"healthy": ok, "reason": reason}
+        print(json.dumps(report, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

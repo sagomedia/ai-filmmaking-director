@@ -1,0 +1,1 @@
+job_id,request_id,shot_id,step,attempt,transport,status,target_filename,upload_folder_url,exact_muse_instruction,packet_json,returned_file_id,returned_file_url,credits_est,verifier_verdict,failed_rules,blocker_code,blocker_reason,updated_at

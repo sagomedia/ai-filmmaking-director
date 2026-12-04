@@ -1,0 +1,2 @@
+request_id,timestamp,what_i_want,prompt_notes,asset_or_drive_links,format,aspect_ratio,quality_mode,autonomy_mode,plan_tier,max_credits,status,progress,credits_used,drive_folder_url,final_video_url,trace_url,blocker_reason
+REQ-EXAMPLE-001,2026-01-15T10:00:00Z,15-second vertical UGC morning skincare routine demo in sunlit bathroom,"Two beats (6s hook + 8s product demo); keep top 14% and bottom 35% safe zones clear",https://drive.google.com/drive/folders/135Vtvsbq27QE2IQqVmfBps87P8yDOr9U,ugc,9:16,NORMAL,FULL_AUTO,pro,,QUEUED,0%,0,,,,
