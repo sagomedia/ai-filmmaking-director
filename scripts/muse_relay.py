@@ -190,6 +190,29 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
     )
     job_id = str(packet.get("job_id") or "").strip()
     job_label = f" (Job `{job_id}`)" if job_id else ""
+    hard_stop_rule = (
+        "8. HARD STOP RULE: If you hit a login prompt, 2FA challenge, CAPTCHA/anti-bot verification, "
+        "daily/monthly quota limit, missing Drive reference file, or missing/changed UI button, STOP immediately "
+        "and reply `BLOCKED: <CODE> — <reason>` (codes: `AUTH_REQUIRED`, `CAPTCHA_GATE`, `QUOTA_EXHAUSTED`, "
+        "`MISSING_ASSET`, `UI_DRIFT`, `TIMEOUT`). Never attempt to bypass security, login, 2FA, or CAPTCHA gates."
+    )
+
+    if stage.lower() == "video_upscale":
+        target_upscale = (upscale_to if upscale_to and upscale_to.lower() != "none" else "") or resolution or "720p"
+        clip_hint = source_clip or "the verified draft clip from the prior step in Flow project history"
+        lines = [
+            f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).",
+            f"2. Locate the verified draft source clip in Flow project/history (`{clip_hint}`) — DO NOT generate a new video from scratch — and confirm settings: "
+            + " | ".join(settings_parts)
+            + ".",
+            "3. Verify you are upscaling the exact locked draft clip without changing model, prompt, references, or outputs (confirm `Outputs = x1`).",
+            f"4. Click Flow's **Upscale** button targeting `{target_upscale}` (DO NOT re-paste prompt or re-roll a new draft; obey Resolution Ladder: `NORMAL -> 720p`, `HQ -> 1080p`, `ULTRA_4K -> 4K`).",
+            f"5. Wait until the `{target_upscale}` upscale finishes 100%.",
+            f"6. Download the finished upscaled video and save/rename it to exact filename `{target_filename}`.",
+            f"7. Upload `{target_filename}` to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+            hard_stop_rule,
+        ]
+        return "\n".join(lines)
 
     lines = [
         f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).",
@@ -199,8 +222,8 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
         f"```text\n{prompt_text}\n```",
         "5. Click Generate and wait until rendering/generation finishes 100%.",
         f"6. Download the finished output and save/rename it to exact filename `{target_filename}`.",
-        f"7. Upload `{target_filename}` to `{dest_folder}` and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
-        "8. HARD STOP RULE: If you hit a login prompt, 2FA challenge, CAPTCHA/anti-bot verification, daily/monthly quota limit, missing Drive reference file, or missing/changed UI button, STOP immediately and reply `BLOCKED: <CODE> — <reason>` (codes: `AUTH_REQUIRED`, `CAPTCHA_GATE`, `QUOTA_EXHAUSTED`, `MISSING_ASSET`, `UI_DRIFT`, `TIMEOUT`). Never attempt to bypass security, login, 2FA, or CAPTCHA gates.",
+        f"7. Upload `{target_filename}` to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+        hard_stop_rule,
     ]
     return "\n".join(lines)
 

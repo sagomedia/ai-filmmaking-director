@@ -786,6 +786,26 @@ class TestMuseRelayAndWorkspaceSync(unittest.TestCase):
         self.assertEqual(len(written), 1)
         self.assertEqual(written[0]["status"], "READY_FOR_MUSE")
 
+        # Dedicated video_upscale instruction must target Upscale button and NOT Click Generate
+        upscale_pkt = {
+            **pkt,
+            "stage": "video_upscale",
+            "source_res": "360p",
+            "resolution": "720p",
+            "upscale_to": "720p",
+            "source_clip": "https://drive.google.com/file/d/fid_360/view",
+            "target_filename": "S01_720p.mp4",
+        }
+        up_inst = muse_relay.compile_muse_instruction(
+            upscale_pkt, upload_folder_url="https://drive.google.com/drive/folders/abc"
+        )
+        self.assertIn("DO NOT generate a new video", up_inst)
+        self.assertIn("Upscale", up_inst)
+        self.assertIn("720p", up_inst)
+        self.assertIn("S01_720p.mp4", up_inst)
+        self.assertIn("BLOCKED: <CODE>", up_inst)
+        self.assertNotIn("Click Generate", up_inst)
+
     def test_workbook_lifecycle_upscale_blocker_retry_pause_and_trace(self) -> None:
         store = workspace_sync.WorkbookStore(state_dir=self.state_dir, backend="local-json")
         clean_env = {"PATH": "/usr/bin:/bin"}
