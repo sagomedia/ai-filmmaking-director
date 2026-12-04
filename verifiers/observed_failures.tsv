@@ -1,1 +1,2 @@
 failure_id	timestamp	request_id	shot_id	feedback	cause	asset_ref	promoted_rule_id
+FAIL-0001	2026-12-04T18:12:07Z	REQ-SKILL-001	S02	S02_start_v2.png hit MISSING_ASSET when browser Flow account differed from Drive connector account	Browser opened drive.google.com under Flow account instead of downloading via Muse Google Drive connector	1Qjidr-WJ32KeHww39PcMlhQVQ3Cg9Yc1	VR-101

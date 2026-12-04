@@ -21,6 +21,7 @@ Never brainstorm, rewrite, shorten, or "improve" Antigravity's prompt. Execute s
 
 3. ATTACH REFERENCES & PASTE PROMPT VERBATIM:
    - Attach ONLY the exact Drive files or @Voice / @Asset slots listed, in exact order.
+   - For Drive references, download to local disk via your Google Drive connector using the listed file_id (do NOT open drive.google.com links in a browser logged into a different Google account), then upload the local file into Flow.
    - Paste Antigravity's prompt verbatim (keep "No music" and all exclusions intact).
 
 4. WAIT, DOWNLOAD & UPLOAD TO DRIVE:

@@ -168,6 +168,20 @@
       "source_request": "BASELINE",
       "user_feedback": "",
       "created_at": "2026-12-04T00:00:00Z"
+    },
+    {
+      "rule_id": "VR-101",
+      "status": "active",
+      "scope": "resources",
+      "kind": "rubric",
+      "severity": "error",
+      "title": "Drive reference handoffs include Drive file_id and connector-download instruction",
+      "check_instruction": "Every Drive reference in a Muse handoff packet/instruction must include explicit Drive file_id and instruct Muse to download via Google Drive connector before uploading into Flow.",
+      "plugin_name": "",
+      "plugin_params": {},
+      "source_request": "REQ-SKILL-001",
+      "user_feedback": "S02_start_v2.png hit MISSING_ASSET when browser Flow account differed from Drive connector account",
+      "created_at": "2026-12-04T18:12:07Z"
     }
   ]
 }

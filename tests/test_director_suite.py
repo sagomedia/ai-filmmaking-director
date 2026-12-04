@@ -515,9 +515,19 @@ class TestVerifiers(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
         self.rules_path = self.tmp / "rules.json"
-        shutil.copy2(REPO_ROOT / "verifiers" / "rules.json", self.rules_path)
+        loaded = json.loads((REPO_ROOT / "verifiers" / "rules.json").read_text(encoding="utf-8"))
+        base_rules = []
+        for rule in loaded.get("rules", []):
+            rid = str(rule.get("rule_id") or "").strip().upper()
+            parts = rid.split("-")
+            if len(parts) == 2 and parts[0] == "VR" and parts[1].isdigit() and int(parts[1]) <= 12:
+                base_rules.append(rule)
+        self.rules_path.write_text(
+            json.dumps({"version": loaded.get("version", 1), "rules": base_rules}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         self.failures_path = self.tmp / "observed_failures.tsv"
-        shutil.copy2(REPO_ROOT / "verifiers" / "observed_failures.tsv", self.failures_path)
+        self.failures_path.write_text(verifiers.FAILURES_HEADER, encoding="utf-8")
 
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
@@ -805,6 +815,25 @@ class TestMuseRelayAndWorkspaceSync(unittest.TestCase):
         self.assertIn("S01_720p.mp4", up_inst)
         self.assertIn("BLOCKED: <CODE>", up_inst)
         self.assertNotIn("Click Generate", up_inst)
+
+        # Dict reference with Drive URL must extract file_id and mention Google Drive connector
+        drive_pkt = {
+            **pkt,
+            "references": [
+                {
+                    "slot": "Start Frame (First Frame)",
+                    "type": "image",
+                    "filename": "S02_start_v2.png",
+                    "url": "https://drive.google.com/file/d/1Qjidr-WJ32KeHww39PcMlhQVQ3Cg9Yc1/view",
+                    "role": "Keep hero cup locked",
+                }
+            ],
+        }
+        drive_inst = muse_relay.compile_muse_instruction(
+            drive_pkt, upload_folder_url="https://drive.google.com/drive/folders/abc"
+        )
+        self.assertIn("file_id=1Qjidr-WJ32KeHww39PcMlhQVQ3Cg9Yc1", drive_inst)
+        self.assertIn("Google Drive connector", drive_inst)
 
     def test_workbook_lifecycle_upscale_blocker_retry_pause_and_trace(self) -> None:
         store = workspace_sync.WorkbookStore(state_dir=self.state_dir, backend="local-json")

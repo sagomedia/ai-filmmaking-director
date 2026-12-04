@@ -60,6 +60,21 @@ def _safe_slug(value: str, default: str = "item") -> str:
     return cleaned or default
 
 
+def _extract_drive_file_id(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    m_path = re.search(r"/file/d/([A-Za-z0-9_-]{12,})", text)
+    if m_path:
+        return m_path.group(1)
+    m_param = re.search(r"[?&]id=([A-Za-z0-9_-]{12,})", text)
+    if m_param:
+        return m_param.group(1)
+    if "/" not in text and re.fullmatch(r"[A-Za-z0-9_-]{12,}", text):
+        return text
+    return ""
+
+
 def _format_references(references: object) -> list[str]:
     if not references:
         return []
@@ -69,9 +84,23 @@ def _format_references(references: object) -> list[str]:
             if isinstance(val, dict):
                 fname = val.get("filename") or val.get("name") or val.get("path") or str(val)
                 firewall = val.get("firewall") or val.get("role") or val.get("ignore") or ""
-                url = val.get("url") or val.get("file_url") or val.get("file_id") or ""
-                extra = f" (Drive: {url})" if url else ""
-                fw = f" — {firewall}" if firewall else ""
+                url = str(val.get("url") or val.get("file_url") or val.get("file_id") or "").strip()
+                fid = str(val.get("file_id") or "").strip() or _extract_drive_file_id(url)
+                extra_parts: list[str] = []
+                if fid:
+                    extra_parts.append(f"file_id={fid}")
+                if url:
+                    extra_parts.append(f"Drive: {url}")
+                extra = f" ({', '.join(extra_parts)})" if extra_parts else ""
+                connector_note = (
+                    f"Fetch via Google Drive connector using file_id={fid} to local disk first "
+                    "(do NOT open drive.google.com in the browser if signed into a different Google account), "
+                    "then upload the local file into the target tool"
+                    if fid
+                    else ""
+                )
+                details = "; ".join(part for part in [str(firewall), connector_note] if part)
+                fw = f" — {details}" if details else ""
                 lines.append(f"   - Slot `{slot}`: `{fname}`{extra}{fw}")
             else:
                 lines.append(f"   - Slot `{slot}`: `{val}`")
@@ -82,11 +111,26 @@ def _format_references(references: object) -> list[str]:
             if isinstance(item, dict):
                 slot = item.get("slot") or item.get("type") or f"Ref {idx}"
                 fname = item.get("filename") or item.get("name") or item.get("path") or f"ref_{idx}"
-                url = item.get("url") or item.get("file_url") or item.get("file_id") or ""
+                url = str(item.get("url") or item.get("file_url") or item.get("file_id") or "").strip()
+                fid = str(item.get("file_id") or "").strip() or _extract_drive_file_id(url)
                 role = item.get("firewall") or item.get("role") or ""
                 ignore = item.get("ignore") or ""
-                details = "; ".join(part for part in [role, f"ignore {ignore}" if ignore else ""] if part)
-                extra = f" (Drive: {url})" if url else ""
+                connector_note = (
+                    f"Fetch via Google Drive connector using file_id={fid} to local disk first "
+                    "(do NOT open drive.google.com in the browser if signed into a different Google account), "
+                    "then upload the local file into the target tool"
+                    if fid
+                    else ""
+                )
+                details = "; ".join(
+                    part for part in [str(role), f"ignore {ignore}" if ignore else "", connector_note] if part
+                )
+                extra_parts: list[str] = []
+                if fid:
+                    extra_parts.append(f"file_id={fid}")
+                if url:
+                    extra_parts.append(f"Drive: {url}")
+                extra = f" ({', '.join(extra_parts)})" if extra_parts else ""
                 fw = f" — {details}" if details else ""
                 lines.append(f"   - {slot}: `{fname}`{extra}{fw}")
             else:
@@ -209,7 +253,7 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
             f"4. Click Flow's **Upscale** button targeting `{target_upscale}` (DO NOT re-paste prompt or re-roll a new draft; obey Resolution Ladder: `NORMAL -> 720p`, `HQ -> 1080p`, `ULTRA_4K -> 4K`).",
             f"5. Wait until the `{target_upscale}` upscale finishes 100%.",
             f"6. Download the finished upscaled video and save/rename it to exact filename `{target_filename}`.",
-            f"7. Upload `{target_filename}` to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+            f"7. Upload `{target_filename}` via your Google Drive connector to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link (plus Flow project URL when applicable), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
             hard_stop_rule,
         ]
         return "\n".join(lines)
@@ -222,7 +266,7 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
         f"```text\n{prompt_text}\n```",
         "5. Click Generate and wait until rendering/generation finishes 100%.",
         f"6. Download the finished output and save/rename it to exact filename `{target_filename}`.",
-        f"7. Upload `{target_filename}` to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link, (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+        f"7. Upload `{target_filename}` via your Google Drive connector to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link (plus Flow project URL when applicable), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
         hard_stop_rule,
     ]
     return "\n".join(lines)
