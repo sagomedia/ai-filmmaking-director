@@ -23,7 +23,8 @@ Your director intelligence and learned quality gates travel automatically via Gi
    *(Run `./setup.sh` without `--install-deps` in offline/managed Python environments to inspect dependencies without modifying site-packages.)*
    This checks Python `3.10+`, verifies `pillow`/`av`/`fastapi`/`uvicorn`, creates `.env` from [`config.example.env`](config.example.env) if missing (never overwrites existing `.env`), checks `ffmpeg`/`gdrive`/`gsheets`/`musegadget`, links `~/.gemini/skills/ai-filmmaking-director`, and runs unit tests if present.
 3. **Edit `.env` for the new machine:**
-   - Keep `DIRECTOR_DRIVE_ROOT_ID=135Vtvsbq27QE2IQqVmfBps87P8yDOr9U` (or point to your shared Drive root).
+   - Keep `DIRECTOR_REFERENCE_DRIVE_ID=135Vtvsbq27QE2IQqVmfBps87P8yDOr9U` (`UGC AD CLIPS/` read-only reference library).
+   - Run `python3 scripts/workspace_sync.py bootstrap-drive` to create your writable `AI Filmmaking Director — Productions` folder in My Drive and put its `folder_id` into `DIRECTOR_DRIVE_ROOT_ID`.
    - Fill `DIRECTOR_SHEET_ID` if connecting a live Google Sheet (`DIRECTOR_SHEET_BACKEND=gsheets` or `mcp`), or keep `local-json` for offline state.
    - Optionally set `MUSE_BRIDGE_URL` and a fresh random `MUSE_BRIDGE_TOKEN` if using the webhook/MCP bridge.
 4. **Reconnect Antigravity Plugins:**
@@ -73,19 +74,26 @@ To reduce repetitive popups safely using Meta's official UI controls:
 ## 4. Connect Google Form -> Google Sheet, `muse_bridge.py` Tunnel & Linux `muse-gadget-sdk`
 
 ### A. 3-Tab Google Sheet + Google Form + Drive Bus
-1. **Create a 3-tab Google Sheet** with exact tab names: `Requests`, `Jobs`, `Verifiers`.
-2. **Import the CSV schemas** (`File -> Import -> Replace current sheet`):
-   - `Requests` <- [`templates/sheets/01_Requests.csv`](templates/sheets/01_Requests.csv) *(only tab the user/Form fills; leave `max_credits` blank for unlimited with full credit logging, `quality_mode=NORMAL` defaults to `360p x1` draft -> `720p` upscale, `HQ` uses `720p -> 1080p`, `ULTRA_4K` uses `720p -> 4K`)*
-   - `Jobs` <- [`templates/sheets/02_Jobs.csv`](templates/sheets/02_Jobs.csv) *(Antigravity <-> Muse stateless queue)*
-   - `Verifiers` <- [`templates/sheets/03_Verifiers.csv`](templates/sheets/03_Verifiers.csv) *(mirrors `verifiers/rules.json`)*
-3. **Optional Google Form:** Attach a Google Form whose responses populate the `Requests` columns (`what_i_want`, `prompt_notes`, `asset_or_drive_links`, `format`, `aspect_ratio`, `quality_mode`, `autonomy_mode`, `plan_tier`, `max_credits`).
-4. **Copy the Sheet ID** from `https://docs.google.com/spreadsheets/d/<SHEET_ID>/edit` into `.env`:
+1. **Create & Seed Automatically (Recommended when `gsheets` & `gdrive` are connected):**
+   ```bash
+   python3 scripts/workspace_sync.py bootstrap-drive --name "AI Filmmaking Director — Productions"
+   python3 scripts/workspace_sync.py bootstrap-sheet --title "AI Filmmaking Director — Control Sheet"
+   ```
+   *(Or manually create a 3-tab Google Sheet named `Requests`, `Jobs`, `Verifiers` and import [`templates/sheets/01_Requests.csv`](templates/sheets/01_Requests.csv), [`02_Jobs.csv`](templates/sheets/02_Jobs.csv), and [`03_Verifiers.csv`](templates/sheets/03_Verifiers.csv). Leave `max_credits` blank for unlimited with full credit logging; `quality_mode=NORMAL` defaults to `360p x1` draft -> `720p` upscale, `HQ` uses `720p -> 1080p`, `ULTRA_4K` uses `720p -> 4K`.)*
+2. **Optional Google Form:** Attach a Google Form whose responses populate the `Requests` columns (`what_i_want`, `prompt_notes`, `asset_or_drive_links`, `format`, `aspect_ratio`, `quality_mode`, `autonomy_mode`, `plan_tier`, `max_credits`).
+3. **Copy the Sheet & Drive IDs** into `.env`:
    ```ini
+   DIRECTOR_REFERENCE_DRIVE_ID=135Vtvsbq27QE2IQqVmfBps87P8yDOr9U
+   DIRECTOR_DRIVE_ROOT_ID=<WRITABLE_PRODUCTIONS_FOLDER_ID>
    DIRECTOR_SHEET_ID=<SHEET_ID>
    DIRECTOR_SHEET_BACKEND=gsheets
    ```
-5. **Drive Folder Layout:** Productions automatically organize under Drive root `135Vtvsbq27QE2IQqVmfBps87P8yDOr9U` (`UGC AD CLIPS/`):
-   `UGC AD CLIPS/productions/<REQUEST_ID>/{inputs,assets,previz,audio,renders,logs,final}`.
+   Pull edits from the live Sheet (and merge Sheet verifier toggles back into `verifiers/rules.json`) anytime via:
+   ```bash
+   python3 scripts/workspace_sync.py pull-sheet --merge-verifiers
+   ```
+4. **Drive Folder Layout:** Reference clips stay untouched in read-only `UGC AD CLIPS/` (`135Vtvsbq27QE2IQqVmfBps87P8yDOr9U`), while new productions organize cleanly under your writable `DIRECTOR_DRIVE_ROOT_ID`:
+   `productions/<REQUEST_ID>/{inputs,assets,previz,audio,renders,logs,final}`.
 
 ### B. Optional Webhook / MCP Bridge (`scripts/muse_bridge.py`) + HTTPS Tunnel
 When driving remote Muse sessions without direct `musegadget` socket access:

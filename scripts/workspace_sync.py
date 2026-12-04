@@ -40,6 +40,7 @@ except ImportError:
 
 
 DEFAULT_DRIVE_ROOT_ID = "135Vtvsbq27QE2IQqVmfBps87P8yDOr9U"
+DEFAULT_REFERENCE_DRIVE_ID = "135Vtvsbq27QE2IQqVmfBps87P8yDOr9U"
 PROJECT_SUBFOLDERS: tuple[str, ...] = (
     "inputs",
     "assets",
@@ -229,6 +230,28 @@ def _assert_safe_gdrive_args(args: list[str]) -> None:
             raise ValueError(f"Blocked forbidden gdrive operation: {token!r}")
 
 
+def _extract_drive_id(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("id", "folderId", "fileId"):
+            val = str(parsed.get(key) or "").strip()
+            if val:
+                return val
+    m_url = re.search(r"/(?:folders|file/d)/([A-Za-z0-9_-]+)", text)
+    if m_url:
+        return m_url.group(1)
+    m_id = re.search(r"\bID:\s*([A-Za-z0-9_-]{12,})", text)
+    if m_id:
+        return m_id.group(1)
+    return ""
+
+
 class DriveBus:
     """Safe wrapper around `gdrive --json` with dry-run support and zero trash calls."""
 
@@ -247,7 +270,20 @@ class DriveBus:
             return out
         if not out:
             return {}
-        return json.loads(out)
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            extracted = _extract_drive_id(out)
+            if extracted:
+                return {"id": extracted, "raw": out}
+            raise
+
+    def capabilities(self, folder_id: str | None = None) -> dict[str, Any]:
+        target = folder_id or self.root_id
+        if self.dry_run:
+            return {"canAddChildren": True, "dry_run": True}
+        data = self._run_gdrive(["readonly", "capabilities", target, "--json"], expect_json=True)
+        return data if isinstance(data, dict) else {}
 
     def ls(self, folder_id: str | None = None, max_results: int = 0) -> list[dict[str, Any]]:
         target = folder_id or self.root_id
@@ -395,6 +431,15 @@ class DriveBus:
                 result["manifest_path"] = str(manifest_path)
             return result
 
+        caps = self.capabilities(self.root_id)
+        if not caps.get("canAddChildren"):
+            raise PermissionError(
+                f"Drive folder {self.root_id!r} is read-only (canAddChildren={caps.get('canAddChildren')!r}). "
+                "Keep DIRECTOR_REFERENCE_DRIVE_ID for read-only reference clips, then run "
+                "`python3 scripts/workspace_sync.py bootstrap-drive` to create a writable productions folder "
+                "and set DIRECTOR_DRIVE_ROOT_ID in .env."
+            )
+
         # Live Drive operations
         prod_existing = self._find_subfolder(self.root_id, "productions")
         if prod_existing and prod_existing.get("id"):
@@ -535,25 +580,112 @@ class WorkbookStore:
             out.append("" if val is None else str(val))
         return out
 
-    def _sync_gsheets_range(self, range_name: str, values: list[list[str]]) -> None:
+    @staticmethod
+    def _parse_gsheets_read_payload(raw_text: str) -> list[list[str]]:
+        text = (raw_text or "").strip()
+        if not text:
+            return []
+        parsed = json.loads(text)
+        raw_rows: list[Any]
+        if isinstance(parsed, list):
+            raw_rows = parsed
+        elif isinstance(parsed, dict):
+            raw_rows = list(
+                parsed.get("values")
+                or parsed.get("rows")
+                or parsed.get("data")
+                or []
+            )
+        else:
+            return []
+        normalized: list[list[str]] = []
+        for row in raw_rows:
+            if isinstance(row, list):
+                normalized.append(["" if cell is None else str(cell) for cell in row])
+        return normalized
+
+    @staticmethod
+    def _rows_to_dicts(rows: list[list[str]], expected_columns: list[str]) -> list[dict[str, str]]:
+        if not rows:
+            return []
+        first_clean = [str(c).strip() for c in rows[0]]
+        if first_clean and first_clean[0] == expected_columns[0]:
+            headers = first_clean
+            body = rows[1:]
+        else:
+            headers = expected_columns
+            body = rows
+        out: list[dict[str, str]] = []
+        for row in body:
+            if not row or not any(str(c).strip() for c in row):
+                continue
+            item: dict[str, str] = {}
+            for idx, col in enumerate(headers):
+                if col:
+                    item[col] = str(row[idx]) if idx < len(row) else ""
+            out.append(item)
+        return out
+
+    def _run_gsheets_batch(self, ops: list[dict[str, Any]], value_input: str = "RAW") -> str:
         self._ensure_gsheets_ready()
         assert self.sheet_id is not None
-        subprocess.run(
-            ["gsheets", "mutate", "write", self.sheet_id, range_name, json.dumps(values)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".json",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(ops, handle, ensure_ascii=False)
+            proc = subprocess.run(
+                [
+                    "gsheets",
+                    "mutate",
+                    "batch",
+                    self.sheet_id,
+                    "-f",
+                    str(tmp_path),
+                    "--value-input",
+                    value_input,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return proc.stdout
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _sync_gsheets_range(self, range_name: str, values: list[list[str]]) -> None:
+        self._run_gsheets_batch([{"op": "write", "range": range_name, "data": values}])
 
     def _sync_gsheets_append(self, tab_name: str, values: list[list[str]]) -> None:
+        self._run_gsheets_batch([{"op": "append", "range": f"{tab_name}!A1", "data": values}])
+
+    def _gsheets_read_values(self, range_name: str) -> list[list[str]]:
         self._ensure_gsheets_ready()
         assert self.sheet_id is not None
-        subprocess.run(
-            ["gsheets", "mutate", "append", self.sheet_id, tab_name, json.dumps(values)],
+        proc = subprocess.run(
+            ["gsheets", "readonly", "read", self.sheet_id, range_name, "--json"],
             check=True,
             capture_output=True,
             text=True,
         )
+        return self._parse_gsheets_read_payload(proc.stdout)
+
+    def _gsheets_find_row(self, tab_name: str, key_val: str) -> int | None:
+        rows = self._gsheets_read_values(f"{tab_name}!A:A")
+        target = key_val.strip()
+        for idx, row in enumerate(rows[1:], start=2):
+            if row and str(row[0]).strip() == target:
+                return idx
+        return None
 
     def submit_request(self, request_data: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -636,11 +768,11 @@ class WorkbookStore:
                     },
                 )
         elif self.backend == "gsheets":
-            if is_new:
-                self._sync_gsheets_append("Requests", [row_vals])
+            live_row_idx = self._gsheets_find_row("Requests", req_id)
+            if live_row_idx is not None:
+                self._sync_gsheets_range(f"Requests!A{live_row_idx}:R{live_row_idx}", [row_vals])
             else:
-                row_idx = list(data["requests"].keys()).index(req_id) + 2
-                self._sync_gsheets_range(f"Requests!A{row_idx}:R{row_idx}", [row_vals])
+                self._sync_gsheets_append("Requests", [row_vals])
 
         return merged
 
@@ -735,11 +867,11 @@ class WorkbookStore:
                     },
                 )
         elif self.backend == "gsheets":
-            if is_new:
-                self._sync_gsheets_append("Jobs", [row_vals])
+            live_row_idx = self._gsheets_find_row("Jobs", job_id)
+            if live_row_idx is not None:
+                self._sync_gsheets_range(f"Jobs!A{live_row_idx}:S{live_row_idx}", [row_vals])
             else:
-                row_idx = list(data["jobs"].keys()).index(job_id) + 2
-                self._sync_gsheets_range(f"Jobs!A{row_idx}:S{row_idx}", [row_vals])
+                self._sync_gsheets_append("Jobs", [row_vals])
 
         return merged
 
@@ -760,6 +892,128 @@ class WorkbookStore:
         if status is not None:
             rows = [j for j in rows if j.get("status") == status]
         return rows
+
+    def pull_from_gsheets(
+        self,
+        rules_path: Path | None = None,
+        merge_verifiers: bool = False,
+    ) -> dict[str, int]:
+        """Pull Requests, Jobs, and Verifiers from live Google Sheets into local workbook."""
+        self._ensure_gsheets_ready()
+        data = self._load()
+
+        req_rows = self._gsheets_read_values("Requests!A:R")
+        req_dicts = self._rows_to_dicts(req_rows, REQUEST_COLUMNS)
+        requests_pulled = 0
+        for item in req_dicts:
+            req_id = str(item.get("request_id") or "").strip()
+            if not req_id:
+                continue
+            existing = data["requests"].get(req_id, {})
+            q_raw = item.get("quality_mode") or existing.get("quality_mode") or "NORMAL"
+            try:
+                quality_mode = credit_budget_estimator.normalize_quality_mode(q_raw)
+            except ValueError:
+                quality_mode = "NORMAL"
+
+            autonomy_raw = str(item.get("autonomy_mode") or existing.get("autonomy_mode") or "FULL_AUTO").strip().upper()
+            if autonomy_raw not in AUTONOMY_MODES:
+                autonomy_raw = "FULL_AUTO"
+
+            plan_raw = str(item.get("plan_tier") or existing.get("plan_tier") or "pro").strip().lower()
+            if plan_raw not in PLAN_TIERS:
+                plan_raw = "pro"
+
+            max_cr_str = str(item.get("max_credits") or "").strip()
+            max_credits: int | None
+            if max_cr_str == "":
+                max_credits = None
+            else:
+                try:
+                    max_credits = int(float(max_cr_str))
+                except ValueError:
+                    max_credits = None
+
+            cr_used_str = str(item.get("credits_used") or "").strip()
+            try:
+                credits_used = int(float(cr_used_str)) if cr_used_str else 0
+            except ValueError:
+                credits_used = 0
+
+            data["requests"][req_id] = {
+                **existing,
+                **item,
+                "request_id": req_id,
+                "timestamp": item.get("timestamp") or existing.get("timestamp") or _utc_now_iso(),
+                "aspect_ratio": item.get("aspect_ratio") or existing.get("aspect_ratio") or "9:16",
+                "quality_mode": quality_mode,
+                "autonomy_mode": autonomy_raw,
+                "plan_tier": plan_raw,
+                "max_credits": max_credits,
+                "status": item.get("status") or existing.get("status") or "QUEUED",
+                "progress": item.get("progress") or existing.get("progress") or "0%",
+                "credits_used": credits_used,
+            }
+            requests_pulled += 1
+
+        job_rows = self._gsheets_read_values("Jobs!A:S")
+        job_dicts = self._rows_to_dicts(job_rows, JOB_COLUMNS)
+        jobs_pulled = 0
+        for item in job_dicts:
+            job_id = str(item.get("job_id") or "").strip()
+            if not job_id:
+                continue
+            existing = data["jobs"].get(job_id, {})
+            att_str = str(item.get("attempt") or "").strip()
+            try:
+                attempt = int(float(att_str)) if att_str else int(existing.get("attempt", 1) or 1)
+            except ValueError:
+                attempt = 1
+
+            cr_est_str = str(item.get("credits_est") or "").strip()
+            credits_est: Any = cr_est_str
+            if cr_est_str != "":
+                try:
+                    credits_est = int(float(cr_est_str))
+                except ValueError:
+                    credits_est = cr_est_str
+
+            data["jobs"][job_id] = {
+                **existing,
+                **item,
+                "job_id": job_id,
+                "attempt": attempt,
+                "credits_est": credits_est,
+                "status": item.get("status") or existing.get("status") or "QUEUED",
+            }
+            jobs_pulled += 1
+
+        ver_rows = self._gsheets_read_values("Verifiers!A:I")
+        ver_dicts = self._rows_to_dicts(ver_rows, VERIFIER_COLUMNS)
+        aligned_verifiers: list[dict[str, str]] = []
+        for item in ver_dicts:
+            rid = str(item.get("rule_id") or "").strip()
+            if not rid:
+                continue
+            aligned_verifiers.append({col: str(item.get(col, "") or "") for col in VERIFIER_COLUMNS})
+        if aligned_verifiers:
+            data["verifiers"] = aligned_verifiers
+
+        self._save(data)
+
+        verifiers_merged = 0
+        if merge_verifiers and aligned_verifiers:
+            target_rules = Path(rules_path) if rules_path is not None else (_REPO_ROOT / "verifiers" / "rules.json")
+            if _verifiers_mod is not None and hasattr(_verifiers_mod, "import_verifiers_rows"):
+                merged_rules = _verifiers_mod.import_verifiers_rows(aligned_verifiers, target_rules)
+                verifiers_merged = len(merged_rules)
+
+        return {
+            "requests_pulled": requests_pulled,
+            "jobs_pulled": jobs_pulled,
+            "verifiers_pulled": len(aligned_verifiers),
+            "verifiers_merged": verifiers_merged,
+        }
 
     def sync_verifiers_from_rules(
         self,
@@ -834,6 +1088,354 @@ class WorkbookStore:
             _atomic_write_text(Path(csv_out_path), buf.getvalue())
 
         return rows
+
+
+def _extract_spreadsheet_id(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if not text:
+        raise RuntimeError("Empty output from `gsheets mutate create`.")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("spreadsheetId", "spreadsheet_id", "id"):
+            val = str(parsed.get(key) or "").strip()
+            if val:
+                return val
+        nested = parsed.get("spreadsheet")
+        if isinstance(nested, dict):
+            for key in ("spreadsheetId", "spreadsheet_id", "id"):
+                val = str(nested.get(key) or "").strip()
+                if val:
+                    return val
+    match = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", text)
+    if match:
+        return match.group(1)
+    match_id = re.search(r"\bID:\s*([A-Za-z0-9_-]{12,})", text)
+    if match_id:
+        return match_id.group(1)
+    raise RuntimeError(f"Could not extract spreadsheetId from gsheets create output: {text}")
+
+
+def _extract_sheet_ids(raw_text: str) -> dict[str, int]:
+    parsed = json.loads(raw_text)
+    items: list[Any]
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        items = list(parsed.get("sheets") or parsed.get("items") or parsed.get("data") or [])
+    else:
+        items = []
+
+    sheet_ids: dict[str, int] = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        props = entry.get("properties") if isinstance(entry.get("properties"), dict) else entry
+        title = str(props.get("title") or props.get("name") or "").strip()
+        sid = props.get("sheetId")
+        if sid is None:
+            sid = props.get("sheet_id")
+        if sid is None:
+            sid = props.get("id")
+        if title and sid is not None:
+            sheet_ids[title] = int(sid)
+    return sheet_ids
+
+
+def _load_verifier_table_rows(rules_path: Path | None = None) -> list[list[str]]:
+    target_rules = Path(rules_path) if rules_path is not None else (_REPO_ROOT / "verifiers" / "rules.json")
+    rows: list[list[str]] = []
+    if _verifiers_mod is not None and hasattr(_verifiers_mod, "export_verifiers_rows"):
+        raw_rows = _verifiers_mod.export_verifiers_rows(target_rules, include_header=False)
+        for item in raw_rows:
+            if isinstance(item, dict):
+                rows.append([str(item.get(col, "") or "") for col in VERIFIER_COLUMNS])
+            else:
+                rows.append([str(item[i] if i < len(item) and item[i] is not None else "") for i in range(len(VERIFIER_COLUMNS))])
+        return rows
+
+    loaded = json.loads(target_rules.read_text(encoding="utf-8"))
+    rules_list = loaded.get("rules", []) if isinstance(loaded, dict) else loaded
+    for rule in rules_list:
+        scope_val = rule.get("scope", "")
+        scope_str = ",".join(str(x) for x in scope_val) if isinstance(scope_val, list) else str(scope_val or "")
+        rows.append(
+            [
+                str(rule.get("rule_id", "")),
+                str(rule.get("status", "active")),
+                scope_str,
+                str(rule.get("kind", "rubric")),
+                str(rule.get("title", "")),
+                str(rule.get("check_instruction", "")),
+                str(rule.get("source_request", "")),
+                str(rule.get("user_feedback", "")),
+                str(rule.get("created_at", "")),
+            ]
+        )
+    return rows
+
+
+def bootstrap_google_sheet(
+    title: str = "AI Filmmaking Director — Control Sheet",
+    rules_path: Path | None = None,
+    include_example_request: bool = True,
+    existing_sheet_id: str | None = None,
+) -> dict[str, Any]:
+    """Create (or idempotently configure), seed, format, and validate a live 3-tab Google Sheet."""
+    if shutil.which("gsheets") is None:
+        raise RuntimeError("`gsheets` CLI is not installed or not on PATH. Connect Google Sheets first.")
+    auth_proc = subprocess.run(["gsheets", "auth", "status"], check=False, capture_output=True, text=True)
+    if auth_proc.returncode != 0:
+        detail = (auth_proc.stderr or auth_proc.stdout or "not authenticated").strip()
+        raise RuntimeError(f"`gsheets` CLI is not authenticated ({detail}).")
+
+    sheet_id = (existing_sheet_id or "").strip()
+    if not sheet_id:
+        create_proc = subprocess.run(
+            ["gsheets", "mutate", "create", "--title", title, "--json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        sheet_id = _extract_spreadsheet_id(create_proc.stdout)
+
+    list_proc = subprocess.run(
+        ["gsheets", "readonly", "list-sheets", sheet_id, "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sheet_ids = _extract_sheet_ids(list_proc.stdout)
+
+    if "Requests" not in sheet_ids:
+        if "Sheet1" in sheet_ids:
+            subprocess.run(
+                ["gsheets", "mutate", "rename-sheet", sheet_id, "--sheet-id", str(sheet_ids["Sheet1"]), "--title", "Requests"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        elif sheet_ids:
+            first_sid = str(next(iter(sheet_ids.values())))
+            subprocess.run(
+                ["gsheets", "mutate", "rename-sheet", sheet_id, "--sheet-id", first_sid, "--title", "Requests"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        else:
+            subprocess.run(
+                ["gsheets", "mutate", "add-sheet", sheet_id, "--title", "Requests"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+    if "Jobs" not in sheet_ids:
+        subprocess.run(
+            ["gsheets", "mutate", "add-sheet", sheet_id, "--title", "Jobs"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    if "Verifiers" not in sheet_ids:
+        subprocess.run(
+            ["gsheets", "mutate", "add-sheet", sheet_id, "--title", "Verifiers"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    list_proc = subprocess.run(
+        ["gsheets", "readonly", "list-sheets", sheet_id, "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sheet_ids = _extract_sheet_ids(list_proc.stdout)
+    for tab in ("Requests", "Jobs", "Verifiers"):
+        if tab not in sheet_ids:
+            raise RuntimeError(f"Expected tab {tab!r} after sheet setup; got {sheet_ids!r}")
+
+    req_values: list[list[str]] = [REQUEST_COLUMNS]
+    if include_example_request:
+        example_csv = _REPO_ROOT / "templates" / "sheets" / "01_Requests.csv"
+        added = False
+        if example_csv.is_file():
+            with example_csv.open("r", encoding="utf-8", newline="") as fh:
+                csv_rows = list(csv.reader(fh))
+            if len(csv_rows) >= 2 and len(csv_rows[1]) == len(REQUEST_COLUMNS):
+                req_values.append(csv_rows[1])
+                added = True
+        if not added:
+            req_values.append(
+                [
+                    "REQ-EXAMPLE-001",
+                    _utc_now_iso(),
+                    "15s vertical skincare UGC reel",
+                    "Hook in first 2s; keep top 14% and bottom 35% clear.",
+                    "https://drive.google.com/drive/folders/135Vtvsbq27QE2IQqVmfBps87P8yDOr9U",
+                    "ugc",
+                    "9:16",
+                    "NORMAL",
+                    "FULL_AUTO",
+                    "pro",
+                    "",
+                    "QUEUED",
+                    "0%",
+                    "0",
+                    "",
+                    "",
+                    "",
+                    "",
+                ]
+            )
+
+    verifier_rows = _load_verifier_table_rows(rules_path=rules_path)
+    ver_values: list[list[str]] = [VERIFIER_COLUMNS] + verifier_rows
+    ops = [
+        {"op": "write", "range": f"Requests!A1:R{len(req_values)}", "data": req_values},
+        {"op": "write", "range": "Jobs!A1:S1", "data": [JOB_COLUMNS]},
+        {"op": "write", "range": f"Verifiers!A1:I{len(ver_values)}", "data": ver_values},
+    ]
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", delete=False) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(ops, handle, ensure_ascii=False)
+        subprocess.run(
+            ["gsheets", "mutate", "batch", sheet_id, "-f", str(tmp_path), "--value-input", "RAW"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    tab_col_counts = {
+        "Requests": len(REQUEST_COLUMNS),
+        "Jobs": len(JOB_COLUMNS),
+        "Verifiers": len(VERIFIER_COLUMNS),
+    }
+    for tab_name, col_count in tab_col_counts.items():
+        sid = str(sheet_ids[tab_name])
+        subprocess.run(
+            [
+                "gsheets",
+                "mutate",
+                "format",
+                sheet_id,
+                "--sheet-id",
+                sid,
+                "--start-row",
+                "0",
+                "--end-row",
+                "1",
+                "--start-col",
+                "0",
+                "--end-col",
+                str(col_count),
+                "--bold",
+                "--bg-color",
+                "#1F2937",
+                "--fg-color",
+                "#FFFFFF",
+                "--wrap",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["gsheets", "mutate", "freeze", sheet_id, "--sheet-id", sid, "--rows", "1"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    validations = [
+        ("Requests!G2:G200", "9:16,16:9,1:1,4:3"),
+        ("Requests!H2:H200", "NORMAL,HQ,ULTRA_4K"),
+        ("Requests!I2:I200", "FULL_AUTO,SEMI_AUTO,SAFE"),
+        ("Requests!J2:J200", "free,plus,pro,ultra"),
+    ]
+    for v_range, v_values in validations:
+        subprocess.run(
+            ["gsheets", "mutate", "data-validation", sheet_id, "--range", v_range, "--values", v_values],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    return {
+        "spreadsheet_id": sheet_id,
+        "url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
+        "tabs": sheet_ids,
+        "verifiers_seeded": len(verifier_rows),
+    }
+
+
+def bootstrap_drive_root(
+    folder_name: str = "AI Filmmaking Director — Productions",
+    parent_id: str | None = None,
+) -> dict[str, Any]:
+    """Find an existing writable Drive root folder or create one in My Drive."""
+    if shutil.which("gdrive") is None:
+        raise RuntimeError("`gdrive` CLI not found on PATH. Connect Google Drive plugin first.")
+
+    search_proc = subprocess.run(
+        ["gdrive", "readonly", "search", "--name-exact", folder_name, "--type", "folder", "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    raw_search = search_proc.stdout.strip()
+    candidates: list[dict[str, Any]] = []
+    if raw_search:
+        parsed = json.loads(raw_search)
+        if isinstance(parsed, list):
+            candidates = [c for c in parsed if isinstance(c, dict)]
+        elif isinstance(parsed, dict):
+            candidates = [c for c in (parsed.get("files") or parsed.get("items") or []) if isinstance(c, dict)]
+
+    bus = DriveBus(root_id=DEFAULT_DRIVE_ROOT_ID, dry_run=False)
+    for cand in candidates:
+        cid = str(cand.get("id") or "").strip()
+        if not cid:
+            continue
+        if parent_id:
+            parents = [str(p) for p in (cand.get("parents") or [])]
+            if parents and parent_id not in parents:
+                continue
+        caps = bus.capabilities(cid)
+        if caps.get("canAddChildren"):
+            return {
+                "folder_id": cid,
+                "name": str(cand.get("name") or folder_name),
+                "url": f"https://drive.google.com/drive/folders/{cid}",
+                "created": False,
+            }
+
+    mkdir_cmd = ["gdrive", "mutate", "mkdir", folder_name, "--json"]
+    if parent_id:
+        mkdir_cmd = ["gdrive", "mutate", "mkdir", folder_name, "--parent", parent_id, "--json"]
+    create_proc = subprocess.run(mkdir_cmd, check=True, capture_output=True, text=True)
+    fid = _extract_drive_id(create_proc.stdout)
+    if not fid:
+        raise RuntimeError(f"Could not extract Drive folder ID from output: {create_proc.stdout}")
+    return {
+        "folder_id": fid,
+        "name": folder_name,
+        "url": f"https://drive.google.com/drive/folders/{fid}",
+        "created": True,
+    }
 
 
 def append_decision(
@@ -1494,12 +2096,28 @@ def main(argv: list[str] | None = None) -> int:
     p_syncv.add_argument("--rules", type=Path, default=_REPO_ROOT / "verifiers" / "rules.json")
     p_syncv.add_argument("--csv-out", type=Path, default=None)
 
+    p_pull = sub.add_parser("pull-sheet", help="Pull Requests, Jobs, and Verifiers from live Google Sheets.")
+    p_pull.add_argument("--rules", type=Path, default=_REPO_ROOT / "verifiers" / "rules.json")
+    p_pull.add_argument("--merge-verifiers", action="store_true", help="Merge sheet verifier toggles/additions into rules.json.")
+
+    p_boot = sub.add_parser("bootstrap-sheet", help="Create, structure, seed, format, and validate a live 3-tab Google Sheet.")
+    p_boot.add_argument("--title", default="AI Filmmaking Director — Control Sheet")
+    p_boot.add_argument("--rules", type=Path, default=_REPO_ROOT / "verifiers" / "rules.json")
+    p_boot.add_argument("--no-example", action="store_true", help="Omit REQ-EXAMPLE-001 sample row from Requests.")
+    p_boot.add_argument("--existing-sheet-id", default=None, help="Configure an existing spreadsheet ID instead of creating a new one.")
+
+    p_bdrive = sub.add_parser("bootstrap-drive", help="Create or reuse a writable Google Drive productions folder.")
+    p_bdrive.add_argument("--name", default="AI Filmmaking Director — Productions")
+    p_bdrive.add_argument("--parent-id", default=None, help="Optional parent Drive folder ID (default: My Drive root).")
+
     args = parser.parse_args(argv)
     eff_env = load_dotenv(args.env_file)
     eff_env.update(os.environ)
 
     state_dir = args.state_dir if args.state_dir is not None else Path(eff_env.get("DIRECTOR_STATE_DIR") or ".director_state")
     backend = (args.backend or eff_env.get("DIRECTOR_SHEET_BACKEND") or "local-json").strip().lower()
+    if args.cmd == "pull-sheet" and args.backend is None:
+        backend = "gsheets"
     sheet_id = args.sheet_id if args.sheet_id is not None else (eff_env.get("DIRECTOR_SHEET_ID") or "")
     drive_root_id = args.drive_root_id if args.drive_root_id is not None else (
         eff_env.get("DIRECTOR_DRIVE_ROOT_ID") or DEFAULT_DRIVE_ROOT_ID
@@ -1508,6 +2126,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "ensure-drive":
         bus = DriveBus(root_id=drive_root_id, dry_run=bool(args.dry_run))
         res = bus.ensure_project_tree(args.request_id, manifest_path=args.manifest)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "bootstrap-drive":
+        res = bootstrap_drive_root(folder_name=args.name, parent_id=args.parent_id)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "bootstrap-sheet":
+        res = bootstrap_google_sheet(
+            title=args.title,
+            rules_path=args.rules,
+            include_example_request=not bool(args.no_example),
+            existing_sheet_id=args.existing_sheet_id or args.sheet_id,
+        )
         print(json.dumps(res, indent=2))
         return 0
 
@@ -1615,6 +2248,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "sync-verifiers":
         rows = store.sync_verifiers_from_rules(rules_path=args.rules, csv_out_path=args.csv_out)
         print(json.dumps({"synced_rules": len(rows), "rules": rows}, indent=2))
+        return 0
+
+    if args.cmd == "pull-sheet":
+        res = store.pull_from_gsheets(
+            rules_path=args.rules,
+            merge_verifiers=bool(args.merge_verifiers),
+        )
+        print(json.dumps(res, indent=2))
         return 0
 
     return 1

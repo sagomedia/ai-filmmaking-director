@@ -162,9 +162,12 @@ python3 scripts/muse_relay.py health
 python3 scripts/muse_relay.py compile --packet packet.json
 python3 scripts/muse_relay.py dispatch --packet packet.json --upload-folder-url https://drive.google.com/drive/folders/135Vtvsbq27QE2IQqVmfBps87P8yDOr9U
 
-# 5. Orchestrate 3-tab workbook, Drive bus (previewed with --dry-run), run_trace.md & pause/pickup
+# 5. Orchestrate 3-tab workbook, live Google Sheet, Drive bus, run_trace.md & pause/pickup
+python3 scripts/workspace_sync.py bootstrap-drive --name "AI Filmmaking Director — Productions"
+python3 scripts/workspace_sync.py bootstrap-sheet --title "AI Filmmaking Director — Control Sheet"
 python3 scripts/workspace_sync.py --dry-run ensure-drive --request REQ-001
 python3 scripts/workspace_sync.py init-request --request REQ-001 --what-i-want "15s UGC demo" --format ugc --aspect-ratio 9:16 --quality-mode NORMAL --autonomy-mode FULL_AUTO --plan-tier pro
+python3 scripts/workspace_sync.py pull-sheet --merge-verifiers
 python3 scripts/workspace_sync.py status
 python3 scripts/workspace_sync.py write-trace --request REQ-001 --out logs/run_trace.md
 python3 scripts/workspace_sync.py pause --request REQ-001 --note "Paused after V1 draft checks"

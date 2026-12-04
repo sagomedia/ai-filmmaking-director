@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import wave
 
 import av
@@ -1139,6 +1140,10 @@ class TestCrossModuleCLIsAndSchemas(unittest.TestCase):
             [
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "workspace_sync.py"),
+                "--backend",
+                "local-json",
+                "--env-file",
+                str(self.tmp / "isolated.env"),
                 "--state-dir",
                 str(state_dir),
                 "init-request",
@@ -1247,6 +1252,183 @@ class TestCrossModuleCLIsAndSchemas(unittest.TestCase):
         self.assertEqual(v_blk["blocker_code"], "VERIFIER_FAILED")
         saved_blk_job = store.get_job(d_blk["job"]["job_id"])
         self.assertIn("VR-007", saved_blk_job["failed_rules"])
+
+    def test_gsheets_batch_writes_row_lookup_and_pull(self) -> None:
+        state_dir = self.tmp / "gs_state"
+        rules_copy = self.tmp / "rules.json"
+        shutil.copy2(REPO_ROOT / "verifiers" / "rules.json", rules_copy)
+
+        captured_batches: list[dict[str, object]] = []
+        sheet_requests_col_a = [["request_id"], ["REQ-001"]]
+        sheet_jobs_col_a = [["job_id"]]
+
+        def fake_which(name: str) -> str | None:
+            if name == "gsheets":
+                return "/opt/antigravity/bin/gsheets"
+            return shutil.which(name)
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gsheets", "auth", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Authentication Status: Logged in\n", stderr="")
+            if cmd[:3] == ["gsheets", "readonly", "read"]:
+                rng = cmd[4]
+                if rng == "Requests!A:A":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sheet_requests_col_a), stderr="")
+                if rng == "Jobs!A:A":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sheet_jobs_col_a), stderr="")
+                if rng == "Requests!A:R":
+                    rows = [
+                        workspace_sync.REQUEST_COLUMNS,
+                        [
+                            "REQ-001", "2026-12-04T00:00:00Z", "Product promo, with comma", "Line 1\nLine 2",
+                            "https://drive.google.com/drive/folders/abc", "ugc", "9:16", "mandatory-hq",
+                            "FULL_AUTO", "pro", "", "IN_PROGRESS", "50%", "24", "", "", "", "",
+                        ],
+                        [
+                            "REQ-002", "2026-12-04T01:00:00Z", "New form row", "", "", "ugc", "9:16",
+                            "NORMAL", "FULL_AUTO", "pro", "40", "QUEUED", "0%", "0", "", "", "", "",
+                        ],
+                    ]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"values": rows}), stderr="")
+                if rng == "Jobs!A:S":
+                    rows = [
+                        workspace_sync.JOB_COLUMNS,
+                        [
+                            "REQ-001_S01_a1", "REQ-001", "S01", "video_draft", "1", "sheet", "ASSET_READY",
+                            "S01_720p.mp4", "https://drive.google.com/drive/folders/renders",
+                            "1. Open flow.google.com", '{"request_id":"REQ-001"}', "fid_99",
+                            "https://drive.google.com/file/d/fid_99/view", "24", "", "", "", "", "2026-12-04T00:05:00Z",
+                        ],
+                    ]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
+                if rng == "Verifiers!A:I":
+                    rows = [
+                        workspace_sync.VERIFIER_COLUMNS,
+                        [
+                            "VR-008", "disabled", "ugc,final_cut", "rubric",
+                            "9:16 safe zones clear (top 14%, bottom 35%, sides 6%)",
+                            "Disabled for landscape test", "REQ-001", "Turn off for 16:9", "2026-12-04T00:00:00Z",
+                        ],
+                        [
+                            "VR-105", "active", "prompt", "rubric", "Ban fake urgency",
+                            "Reject countdown timer claims.", "REQ-001", "Saw fake countdown", "2026-12-04T02:00:00Z",
+                        ],
+                    ]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
+            if cmd[:3] == ["gsheets", "mutate", "batch"]:
+                f_idx = cmd.index("-f") + 1
+                batch_file = Path(cmd[f_idx])
+                ops = json.loads(batch_file.read_text(encoding="utf-8"))
+                captured_batches.append({"cmd": cmd, "ops": ops})
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+            raise AssertionError(f"Unexpected gsheets command: {cmd}")
+
+        with unittest.mock.patch.object(workspace_sync.shutil, "which", side_effect=fake_which), \
+             unittest.mock.patch.object(workspace_sync.subprocess, "run", side_effect=fake_run):
+            store = workspace_sync.WorkbookStore(state_dir=state_dir, backend="gsheets", sheet_id="SHEET_XYZ")
+
+            # Existing REQ-001 in column A row 2 -> must emit write to Requests!A2:R2 (with 'data', not 'values')
+            store.submit_request({
+                "request_id": "REQ-001",
+                "what_i_want": "Ad with, commas",
+                "prompt_notes": "Line A\nLine B",
+                "quality_mode": "HQ",
+            })
+            # New job -> must emit append to Jobs!A1
+            store.upsert_job({
+                "job_id": "REQ-001_S01_a1",
+                "request_id": "REQ-001",
+                "shot_id": "S01",
+                "packet_json": {"hello": "world, test"},
+            })
+            # Pull back from live Sheet + merge verifiers
+            pulled = store.pull_from_gsheets(rules_path=rules_copy, merge_verifiers=True)
+
+        self.assertEqual(len(captured_batches), 2)
+        op_req = captured_batches[0]["ops"][0]
+        self.assertEqual(op_req["op"], "write")
+        self.assertEqual(op_req["range"], "Requests!A2:R2")
+        self.assertIn("data", op_req)
+        self.assertNotIn("values", op_req)
+        self.assertEqual(op_req["data"][0][2], "Ad with, commas")
+        self.assertIn("Line B", op_req["data"][0][3])
+        self.assertIn("--value-input", captured_batches[0]["cmd"])
+        self.assertIn("RAW", captured_batches[0]["cmd"])
+
+        op_job = captured_batches[1]["ops"][0]
+        self.assertEqual(op_job["op"], "append")
+        self.assertEqual(op_job["range"], "Jobs!A1")
+        self.assertIn("data", op_job)
+
+        self.assertEqual(pulled["requests_pulled"], 2)
+        self.assertEqual(pulled["jobs_pulled"], 1)
+        self.assertEqual(pulled["verifiers_pulled"], 2)
+        req1 = store.get_request("REQ-001")
+        req2 = store.get_request("REQ-002")
+        self.assertEqual(req1["quality_mode"], "HQ")
+        self.assertIsNone(req1["max_credits"])
+        self.assertEqual(req2["max_credits"], 40)
+        self.assertEqual(store.get_job("REQ-001_S01_a1")["returned_file_id"], "fid_99")
+
+        merged_rules = {r["rule_id"]: r for r in verifiers.load_rules(rules_copy)}
+        self.assertEqual(merged_rules["VR-008"]["status"], "disabled")
+        self.assertIn("VR-105", merged_rules)
+
+    def test_drive_readonly_guard_and_bootstrap_drive_root(self) -> None:
+        def fake_which(name: str) -> str | None:
+            if name == "gdrive":
+                return "/opt/antigravity/bin/gdrive"
+            return shutil.which(name)
+
+        # Case 1: Read-only folder raises PermissionError before any mkdir
+        def fake_run_ro(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gdrive", "readonly", "capabilities"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"canDownload": True, "canListChildren": True}), stderr=""
+                )
+            raise AssertionError(f"Should not execute {cmd} after read-only capability failure")
+
+        bus = workspace_sync.DriveBus(root_id="READONLY_ID", dry_run=False)
+        with unittest.mock.patch.object(workspace_sync.shutil, "which", side_effect=fake_which), \
+             unittest.mock.patch.object(workspace_sync.subprocess, "run", side_effect=fake_run_ro):
+            with self.assertRaises(PermissionError) as ctx:
+                bus.ensure_project_tree("REQ-001")
+        self.assertIn("bootstrap-drive", str(ctx.exception))
+
+        # Case 2: bootstrap_drive_root creates folder when search returns [] (handles plain text ID too)
+        def fake_run_create(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gdrive", "readonly", "search"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[:3] == ["gdrive", "mutate", "mkdir"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="Created folder AI Filmmaking Director — Productions (ID: folder_new_123)\n", stderr=""
+                )
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with unittest.mock.patch.object(workspace_sync.shutil, "which", side_effect=fake_which), \
+             unittest.mock.patch.object(workspace_sync.subprocess, "run", side_effect=fake_run_create):
+            created = workspace_sync.bootstrap_drive_root("AI Filmmaking Director — Productions")
+        self.assertTrue(created["created"])
+        self.assertEqual(created["folder_id"], "folder_new_123")
+
+        # Case 3: bootstrap_drive_root reuses existing writable folder
+        def fake_run_reuse(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gdrive", "readonly", "search"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps([{"id": "folder_ro_1", "name": "Prod"}, {"id": "folder_rw_2", "name": "Prod"}]), stderr=""
+                )
+            if cmd[:3] == ["gdrive", "readonly", "capabilities"]:
+                fid = cmd[3]
+                if fid == "folder_ro_1":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"canListChildren": True}), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"canAddChildren": True}), stderr="")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with unittest.mock.patch.object(workspace_sync.shutil, "which", side_effect=fake_which), \
+             unittest.mock.patch.object(workspace_sync.subprocess, "run", side_effect=fake_run_reuse):
+            reused = workspace_sync.bootstrap_drive_root("Prod")
+        self.assertFalse(reused["created"])
+        self.assertEqual(reused["folder_id"], "folder_rw_2")
 
 
 if __name__ == "__main__":
