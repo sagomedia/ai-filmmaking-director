@@ -8,6 +8,7 @@ import csv
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -1429,6 +1430,32 @@ class TestCrossModuleCLIsAndSchemas(unittest.TestCase):
             reused = workspace_sync.bootstrap_drive_root("Prod")
         self.assertFalse(reused["created"])
         self.assertEqual(reused["folder_id"], "folder_rw_2")
+
+    def test_muse_relay_health_reads_env_file(self) -> None:
+        env_path = self.tmp / "relay.env"
+        env_path.write_text(
+            "DIRECTOR_SHEET_BACKEND=gsheets\nDIRECTOR_MUSE_TRANSPORTS=sheet,manual\n",
+            encoding="utf-8",
+        )
+        clean_proc_env = {k: v for k, v in os.environ.items() if not k.startswith(("DIRECTOR_", "MUSE_"))}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "muse_relay.py"),
+                "--env-file",
+                str(env_path),
+                "health",
+            ],
+            cwd=str(REPO_ROOT),
+            env=clean_proc_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        report = json.loads(proc.stdout)
+        self.assertEqual(list(report.keys()), ["sheet", "manual"])
+        self.assertTrue(report["sheet"]["healthy"])
+        self.assertTrue(report["manual"]["healthy"])
 
 
 if __name__ == "__main__":

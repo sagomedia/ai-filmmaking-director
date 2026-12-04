@@ -69,6 +69,8 @@ def create_app(
     token: str | None = None,
     allow_insecure_dev: bool = False,
     allowed_repo_roots: list[Path] | None = None,
+    backend: str = "local-json",
+    sheet_id: str | None = None,
 ) -> FastAPI:
     """Create the Muse bridge FastAPI application."""
     eff_state_dir = Path(state_dir) if state_dir is not None else Path(
@@ -77,14 +79,18 @@ def create_app(
     roots_raw = allowed_repo_roots if allowed_repo_roots is not None else [_REPO_ROOT]
     resolved_roots = [Path(r).resolve() for r in roots_raw]
 
-    store = workspace_sync.WorkbookStore(state_dir=eff_state_dir, backend="local-json")
+    store = workspace_sync.WorkbookStore(state_dir=eff_state_dir, backend=backend, sheet_id=sheet_id)
     tasks_lock = threading.Lock()
     tasks_mem: dict[str, dict[str, Any]] = {}
 
     def _effective_token() -> str:
         if token is not None:
             return token.strip()
-        return (os.environ.get("MUSE_BRIDGE_TOKEN") or "").strip()
+        return (
+            os.environ.get("MUSE_BRIDGE_TOKEN")
+            or workspace_sync.load_dotenv().get("MUSE_BRIDGE_TOKEN")
+            or ""
+        ).strip()
 
     def _require_bearer_auth(request: Request) -> None:
         expected = _effective_token()

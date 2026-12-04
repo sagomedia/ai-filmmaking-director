@@ -512,6 +512,59 @@ def dispatch_job(
     }
 
 
+def _parse_dotenv_file(env_path: Path | None = None) -> dict[str, str]:
+    if env_path is None:
+        cwd_env = Path.cwd() / ".env"
+        repo_env = _REPO_ROOT / ".env"
+        if cwd_env.is_file():
+            target = cwd_env
+        elif repo_env.is_file():
+            target = repo_env
+        else:
+            return {}
+    else:
+        target = Path(env_path)
+        if not target.is_file():
+            return {}
+
+    parsed: dict[str, str] = {}
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            quote = val[0]
+            inner = val[1:-1]
+            if quote == '"':
+                inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+            val = inner
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        parsed[key] = val
+    return parsed
+
+
+def _load_effective_env(env_file: Path | None = None) -> dict[str, str]:
+    """Load .env (via workspace_sync.load_dotenv when ready, else inline) + os.environ."""
+    loaded: dict[str, str]
+    ws_mod = sys.modules.get("scripts.workspace_sync") or sys.modules.get("workspace_sync")
+    if ws_mod is not None and hasattr(ws_mod, "load_dotenv"):
+        loaded = dict(ws_mod.load_dotenv(env_file))
+    else:
+        loaded = _parse_dotenv_file(env_file)
+    loaded.update(os.environ)
+    return loaded
+
+
 def _load_json_arg(path_str: str) -> dict:
     if path_str == "-":
         raw = sys.stdin.read()
@@ -525,6 +578,7 @@ def _load_json_arg(path_str: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compile stateless Muse instructions and dispatch packets across transports.")
+    parser.add_argument("--env-file", type=Path, default=None, help="Optional explicit .env file path.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_comp = sub.add_parser("compile", help="Compile a job packet into 8-step stateless Muse instructions.")
@@ -537,12 +591,16 @@ def main(argv: list[str] | None = None) -> int:
     p_disp.add_argument("--upload-folder-url", default="", help="Optional Google Drive upload folder URL.")
     p_disp.add_argument("--transports", default="", help="Comma-separated transport override (default: muse-gadget,webhook,sheet,manual).")
     p_disp.add_argument("--state-dir", type=Path, default=Path(".director_state"), help="State directory for manual cards.")
+    p_disp.add_argument("--env-file", type=Path, default=argparse.SUPPRESS, help="Optional explicit .env file path.")
 
     p_hlth = sub.add_parser("health", help="Check health of all configured Muse transports.")
     p_hlth.add_argument("--transports", default="", help="Comma-separated list of transports to inspect.")
     p_hlth.add_argument("--state-dir", type=Path, default=Path(".director_state"))
+    p_hlth.add_argument("--env-file", type=Path, default=argparse.SUPPRESS, help="Optional explicit .env file path.")
 
     args = parser.parse_args(argv)
+    eff_env = _load_effective_env(getattr(args, "env_file", None))
+
     if args.cmd == "compile":
         packet = _load_json_arg(args.packet)
         instruction = compile_muse_instruction(packet, upload_folder_url=args.upload_folder_url)
@@ -560,12 +618,17 @@ def main(argv: list[str] | None = None) -> int:
             upload_folder_url=args.upload_folder_url,
             transports=t_list,
             state_dir=args.state_dir,
+            env=eff_env,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("dispatched") else 1
 
     if args.cmd == "health":
-        t_list = [t.strip() for t in args.transports.split(",") if t.strip()] if args.transports else list(DEFAULT_TRANSPORTS)
+        if args.transports:
+            t_list = [t.strip() for t in args.transports.split(",") if t.strip()]
+        else:
+            env_transports = (eff_env.get("DIRECTOR_MUSE_TRANSPORTS") or "").strip()
+            t_list = [t.strip() for t in env_transports.split(",") if t.strip()] if env_transports else list(DEFAULT_TRANSPORTS)
         registry = _build_transport_map()
         report: dict[str, dict[str, object]] = {}
         for name in t_list:
@@ -573,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
             if tr is None:
                 report[name] = {"healthy": False, "reason": f"Unknown transport '{name}'"}
                 continue
-            ok, reason = tr.health_check(env=os.environ)  # type: ignore[attr-defined]
+            ok, reason = tr.health_check(env=eff_env)  # type: ignore[attr-defined]
             report[name] = {"healthy": ok, "reason": reason}
         print(json.dumps(report, indent=2))
         return 0
