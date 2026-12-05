@@ -58,10 +58,10 @@ Stateless click reference for [`browser-runner`](MUSE_RUNNER_PROMPT.md). Never a
 
 ---
 
-## 4. Google Drive (`drive.google.com`) & Google Sheets (`docs.google.com`)
+## 4. Google Drive Connector & Google Sheets (`docs.google.com`)
 
-- **Drive Upload:** Open exact `upload_folder_url` (`UGC AD CLIPS/productions/<REQUEST_ID>/{inputs,assets,previz,audio,renders,logs,final}`) -> **New -> File upload** -> upload exact `target_filename` -> copy **Drive File ID** + **File Link**.
-- **`Jobs` Sheet Update (`sheet` mode only):** Find row by `job_id`:
-  - **On success:** Set `status = ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`.
-  - **On blocker:** Set `status = BLOCKED`, `blocker_code` (`AUTH_REQUIRED` | `CAPTCHA_GATE` | `QUOTA_EXHAUSTED` | `MISSING_ASSET` | `UI_DRIFT` | `TIMEOUT`), `blocker_reason`, `updated_at`.
+- **Drive Upload / Download (Connector ONLY):** Use your **Google Drive connector** with the exact `file_id` (for downloads) or `folder_id` from `upload_folder_url` (for uploads). Never open `drive.google.com` in the browser when Flow runs under a different Google account.
+- **`Jobs` Sheet Update (`sheet` mode only — NEVER shift/clear `H:K`):** Find row by `job_id` (`col A`):
+  - **On success:** Write ONLY `G` (`status=ASSET_READY`), `L` (`returned_file_id`), `M` (`returned_file_url`), `N` (`credits_est`), `R` (`flow_project_url=<Flow URL>` if Flow), and `S` (`updated_at`).
+  - **On blocker:** Write ONLY `G` (`status=BLOCKED`), `Q` (`blocker_code`: `AUTH_REQUIRED` | `CAPTCHA_GATE` | `QUOTA_EXHAUSTED` | `MISSING_ASSET` | `UI_DRIFT` | `TIMEOUT`), `R` (`blocker_reason`), and `S` (`updated_at`).
   - Never edit `Requests` user columns or `Verifiers` rows.

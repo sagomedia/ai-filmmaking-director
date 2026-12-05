@@ -141,6 +141,29 @@ def _format_references(references: object) -> list[str]:
     return lines
 
 
+def _extract_flow_url(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"https://flow\.google\.com/[^\s`'\"),>]+", text)
+    return match.group(0) if match else ""
+
+
+def _extract_drive_folder_id(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    m_folder = re.search(r"/folders/([A-Za-z0-9_-]{12,})", text)
+    if m_folder:
+        return m_folder.group(1)
+    m_param = re.search(r"[?&]id=([A-Za-z0-9_-]{12,})", text)
+    if m_param:
+        return m_param.group(1)
+    if "/" not in text and re.fullmatch(r"[A-Za-z0-9_-]{12,}", text):
+        return text
+    return ""
+
+
 def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
     """Compile a self-contained, 8-step stateless browser instruction for Meta Muse."""
     tool_raw = str(packet.get("tool") or "google_flow").strip()
@@ -151,6 +174,7 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
     model = str(packet.get("model") or "Omni 1.2 Flash").strip()
     mode = str(packet.get("mode") or "").strip()
     stage = str(packet.get("stage") or "").strip()
+    request_id = str(packet.get("request_id") or "").strip()
     outputs = int(packet.get("outputs", 1) or 1)
     aspect = str(packet.get("aspect_ratio") or packet.get("aspect") or "").strip()
     duration = packet.get("duration_s") if packet.get("duration_s") is not None else packet.get("duration")
@@ -164,9 +188,16 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
         or packet.get("source_file_id")
         or ""
     ).strip()
+    flow_project_url = (
+        str(packet.get("flow_project_url") or "").strip()
+        or _extract_flow_url(source_clip)
+        or _extract_flow_url(str(packet.get("blocker_reason") or ""))
+    )
+
+    is_upscale = stage.lower() == "video_upscale"
 
     settings_parts: list[str] = [f"Model = {model}"]
-    if mode:
+    if mode and not is_upscale:
         settings_parts.append(f"Mode = {mode}")
     if stage:
         settings_parts.append(f"Stage = {stage}")
@@ -175,13 +206,13 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
         settings_parts.append(f"Aspect Ratio = {aspect}")
     if duration is not None and str(duration) != "":
         settings_parts.append(f"Duration = {duration}s")
-    if source_res and stage == "video_upscale":
+    if source_res and is_upscale:
         settings_parts.append(f"Source Resolution = {source_res}")
     if resolution:
         settings_parts.append(f"Resolution = {resolution}")
     if upscale_to and upscale_to.lower() != "none":
         settings_parts.append(f"Upscale Target = {upscale_to}")
-    if source_clip:
+    if is_upscale and source_clip and "drive.google.com" not in source_clip:
         settings_parts.append(f"Source Clip = {source_clip}")
 
     # Voice / music toggles
@@ -232,41 +263,60 @@ def compile_muse_instruction(packet: dict, upload_folder_url: str = "") -> str:
         or str(packet.get("upload_folder_url") or "").strip()
         or "assigned Google Drive project folder"
     )
+    dest_folder_id = _extract_drive_folder_id(dest_folder)
+    dest_label = f"`{dest_folder}` (folder_id={dest_folder_id})" if dest_folder_id else f"`{dest_folder}`"
+
     job_id = str(packet.get("job_id") or "").strip()
     job_label = f" (Job `{job_id}`)" if job_id else ""
+    project_note = (
+        f" Open existing Flow project `{request_id}` at `{flow_project_url}` if shown, otherwise create/reuse one Flow project named `{request_id}`."
+        if (request_id and tool_key in {"google_flow", "flow"} and not is_upscale)
+        else ""
+    )
+    sheet_cols_note = (
+        "in `sheet` mode update ONLY columns `G` (`status=ASSET_READY`), `L` (`returned_file_id`), "
+        "`M` (`returned_file_url`), `N` (`credits_est`), `R` (`flow_project_url=<Flow URL>` if Flow), "
+        "and `S` (`updated_at`) for the matching `job_id` row (NEVER shift or clear columns `H:K`)"
+    )
     hard_stop_rule = (
         "8. HARD STOP RULE: If you hit a login prompt, 2FA challenge, CAPTCHA/anti-bot verification, "
         "daily/monthly quota limit, missing Drive reference file, or missing/changed UI button, STOP immediately "
         "and reply `BLOCKED: <CODE> — <reason>` (codes: `AUTH_REQUIRED`, `CAPTCHA_GATE`, `QUOTA_EXHAUSTED`, "
-        "`MISSING_ASSET`, `UI_DRIFT`, `TIMEOUT`). Never attempt to bypass security, login, 2FA, or CAPTCHA gates."
+        "`MISSING_ASSET`, `UI_DRIFT`, `TIMEOUT`; write ONLY `G=BLOCKED`, `Q=<CODE>`, `R=<reason>`, `S=<updated_at>`). "
+        "Never attempt to bypass security, login, 2FA, or CAPTCHA gates."
     )
 
-    if stage.lower() == "video_upscale":
+    if is_upscale:
         target_upscale = (upscale_to if upscale_to and upscale_to.lower() != "none" else "") or resolution or "720p"
-        clip_hint = source_clip or "the verified draft clip from the prior step in Flow project history"
+        upscale_open_url = flow_project_url or target_url
+        project_hint = f"Flow project `{request_id}`" if request_id else "Flow project history"
+        if source_clip and "drive.google.com" not in source_clip:
+            clip_hint = source_clip
+        else:
+            clip_hint = f"the verified `{source_res or '360p'}` draft clip inside {project_hint}"
         lines = [
-            f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).",
-            f"2. Locate the verified draft source clip in Flow project/history (`{clip_hint}`) — DO NOT generate a new video from scratch — and confirm settings: "
+            f"1. Open exact URL: {upscale_open_url} (Tool: `{tool_raw}`{job_label}).",
+            f"2. Locate `{clip_hint}` directly in Flow (never hunt in Google Drive; DO NOT generate a new video from scratch) and confirm settings: "
             + " | ".join(settings_parts)
             + ".",
-            "3. Verify you are upscaling the exact locked draft clip without changing model, prompt, references, or outputs (confirm `Outputs = x1`).",
-            f"4. Click Flow's **Upscale** button targeting `{target_upscale}` (DO NOT re-paste prompt or re-roll a new draft; obey Resolution Ladder: `NORMAL -> 720p`, `HQ -> 1080p`, `ULTRA_4K -> 4K`).",
-            f"5. Wait until the `{target_upscale}` upscale finishes 100%.",
-            f"6. Download the finished upscaled video and save/rename it to exact filename `{target_filename}`.",
-            f"7. Upload `{target_filename}` via your Google Drive connector to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link (plus Flow project URL when applicable), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+            f"3. Hover/open that exact `{source_res or '360p'}` draft clip card without editing prompt, references, or outputs (confirm `Outputs = x1`).",
+            f"4. Click Flow's **Upscale** (or Download -> **{target_upscale} Upscale**) action targeting `{target_upscale}` (DO NOT re-paste prompt or re-roll a new draft; obey Resolution Ladder: `NORMAL -> 720p`, `HQ -> 1080p`, `ULTRA_4K -> 4K`).",
+            f"5. Wait until the `{target_upscale}` upscale finishes 100% (poll every 15s; report `BLOCKED: TIMEOUT` if stuck >8 min with no progress).",
+            f"6. Download the finished `{target_upscale}` upscaled video and save/rename it to exact filename `{target_filename}`.",
+            f"7. Upload `{target_filename}` via your Google Drive connector (NOT browser drive.google.com) to {dest_label}, {sheet_cols_note}, and reply with: (a) Drive File ID and Drive link (plus exact `flow_project_url`), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
             hard_stop_rule,
         ]
         return "\n".join(lines)
 
     lines = [
-        f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).",
+        f"1. Open exact URL: {target_url} (Tool: `{tool_raw}`{job_label}).{project_note}",
         "2. Select exact model, mode, and settings (confirm `Outputs = x1` before generating): " + " | ".join(settings_parts) + ".",
         step3,
         "4. Paste the prompt VERBATIM below — DO NOT REWRITE, paraphrase, shorten, or add extra words:\n"
         f"```text\n{prompt_text}\n```",
-        "5. Click Generate and wait until rendering/generation finishes 100%.",
+        "5. Click Generate and wait until rendering/generation finishes 100% (poll every 15s).",
         f"6. Download the finished output and save/rename it to exact filename `{target_filename}`.",
-        f"7. Upload `{target_filename}` via your Google Drive connector to `{dest_folder}`, in `sheet` mode update the matching `job_id` row in `Jobs` (`status=ASSET_READY`, `returned_file_id`, `returned_file_url`, `credits_est`, `updated_at`), and reply with: (a) Drive File ID and Drive link (plus Flow project URL when applicable), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
+        f"7. Upload `{target_filename}` via your Google Drive connector (NOT browser drive.google.com) to {dest_label}, {sheet_cols_note}, and reply with: (a) Drive File ID and Drive link (plus exact `flow_project_url` if Flow), (b) exact observed settings (model/mode/resolution/duration/aspect/outputs), and (c) observed credits spent.",
         hard_stop_rule,
     ]
     return "\n".join(lines)

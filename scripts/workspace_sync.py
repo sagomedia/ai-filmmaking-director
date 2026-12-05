@@ -1717,13 +1717,19 @@ def record_muse_return(
                 }
             )
     else:
+        if blocker_reason is not None:
+            kept_reason = str(blocker_reason)
+        elif "flow.google.com" in str(existing.get("blocker_reason") or ""):
+            kept_reason = str(existing.get("blocker_reason") or "")
+        else:
+            kept_reason = ""
         updates.update(
             {
                 "status": "ASSET_READY",
                 "returned_file_id": file_id if file_id is not None else existing.get("returned_file_id", ""),
                 "returned_file_url": file_url if file_url is not None else existing.get("returned_file_url", ""),
                 "blocker_code": "",
-                "blocker_reason": "",
+                "blocker_reason": kept_reason,
             }
         )
         updated_job = store.upsert_job(updates)
@@ -1797,6 +1803,18 @@ def complete_verification(
     failed_str = ",".join(failed_rules_list)
 
     if verdict == "PASS":
+        captured_flow_url = ""
+        for raw_candidate in (
+            job.get("flow_project_url"),
+            job.get("blocker_reason"),
+            pkt.get("flow_project_url"),
+            pkt.get("source_clip"),
+        ):
+            m_flow = re.search(r"https://flow\.google\.com/[^\s`'\"),>]+", str(raw_candidate or ""))
+            if m_flow:
+                captured_flow_url = m_flow.group(0)
+                break
+
         store.upsert_job(
             {
                 "job_id": job_id,
@@ -1816,13 +1834,15 @@ def complete_verification(
             draft_res, upscale_target = credit_budget_estimator.resolve_ladder(quality_mode, model, plan)
             if upscale_target != "none":
                 next_job_id = f"{job_id}_upscale"
+                orig_target_name = str(pkt.get("target_filename") or job.get("target_filename") or "output.mp4")
                 next_filename = _derive_upscale_filename(
-                    str(pkt.get("target_filename") or job.get("target_filename") or "output.mp4"),
+                    orig_target_name,
                     draft_res,
                     upscale_target,
                 )
+                base_clean = {k: v for k, v in pkt.items() if k != "references"}
                 next_packet = {
-                    **pkt,
+                    **base_clean,
                     "job_id": next_job_id,
                     "request_id": request_id,
                     "shot_id": str(pkt.get("shot_id") or job.get("shot_id") or ""),
@@ -1836,7 +1856,8 @@ def complete_verification(
                     "target_filename": next_filename,
                     "source_file_id": job.get("returned_file_id", ""),
                     "source_file_url": job.get("returned_file_url", ""),
-                    "source_clip": job.get("returned_file_url") or job.get("target_filename") or "",
+                    "flow_project_url": captured_flow_url,
+                    "source_clip": captured_flow_url or f"Flow project '{request_id}' ({orig_target_name})",
                 }
                 next_job = store.upsert_job(
                     {

@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             f"[3:a]adelay={args.vo_delay_ms}|{args.vo_delay_ms},asplit=2[vo_mix][vo_sc]; "
             f"[4:a]volume={args.music_db}dB,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.2f}:d=0.8[mus]; "
             f"[mus][vo_sc]sidechaincompress=threshold=0.03:ratio=5:attack=25:release=450:knee=4[mus_duck]; "
-            f"[afoley][vo_mix][mus_duck]amix=inputs=3:duration=first:normalize=0,loudnorm=I=-14:TP=-1.0:LRA=11[aout]"
+            f"[afoley][vo_mix][mus_duck]amix=inputs=3:duration=first:normalize=0,loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,alimiter=limit=0.891:attack=2:release=50[aout]"
         )
         _run_ffmpeg([
             "ffmpeg", "-y",
@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             "-filter_complex", fc,
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-            "-video_track_timescale", "12288", "-c:a", "aac", "-b:a", "256k",
+            "-video_track_timescale", "12288", "-c:a", "aac", "-ar", "48000", "-b:a", "256k",
             str(args.out),
         ], args.dry_run)
     return 0

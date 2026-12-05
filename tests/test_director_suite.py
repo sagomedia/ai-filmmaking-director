@@ -830,10 +830,31 @@ class TestMuseRelayAndWorkspaceSync(unittest.TestCase):
             ],
         }
         drive_inst = muse_relay.compile_muse_instruction(
-            drive_pkt, upload_folder_url="https://drive.google.com/drive/folders/abc"
+            drive_pkt,
+            upload_folder_url="https://drive.google.com/drive/folders/1Gg7djXQGgANUDCOrTkoV1MwUYl2mfNns",
         )
         self.assertIn("file_id=1Qjidr-WJ32KeHww39PcMlhQVQ3Cg9Yc1", drive_inst)
+        self.assertIn("folder_id=1Gg7djXQGgANUDCOrTkoV1MwUYl2mfNns", drive_inst)
         self.assertIn("Google Drive connector", drive_inst)
+        self.assertIn("NOT browser drive.google.com", drive_inst)
+
+        upscale_pkt = {
+            **drive_pkt,
+            "stage": "video_upscale",
+            "source_res": "360p",
+            "resolution": "720p",
+            "upscale_to": "720p",
+            "target_filename": "S02_720p.mp4",
+            "flow_project_url": "https://flow.google.com/project/proj-999",
+        }
+        upscale_inst = muse_relay.compile_muse_instruction(
+            upscale_pkt,
+            upload_folder_url="https://drive.google.com/drive/folders/1Gg7djXQGgANUDCOrTkoV1MwUYl2mfNns",
+        )
+        self.assertIn("1. Open exact URL: https://flow.google.com/project/proj-999", upscale_inst)
+        self.assertIn("columns `G`", upscale_inst)
+        self.assertNotIn("Mode =", upscale_inst)
+        self.assertNotIn("Start Frame (First Frame)", upscale_inst)
 
     def test_workbook_lifecycle_upscale_blocker_retry_pause_and_trace(self) -> None:
         store = workspace_sync.WorkbookStore(state_dir=self.state_dir, backend="local-json")
@@ -848,7 +869,12 @@ class TestMuseRelayAndWorkspaceSync(unittest.TestCase):
         self.assertEqual(disp_n["job"]["status"], "READY_FOR_MUSE")
 
         ret_n = workspace_sync.record_muse_return(
-            store, job_id_n, file_id="fid_360", file_url="https://drive.google.com/file/d/fid_360/view", credits_actual=8
+            store,
+            job_id_n,
+            file_id="fid_360",
+            file_url="https://drive.google.com/file/d/fid_360/view",
+            credits_actual=8,
+            blocker_reason="flow_project_url=https://flow.google.com/project/proj-n",
         )
         self.assertEqual(ret_n["status"], "ASSET_READY")
         self.assertEqual(store.get_request("REQ-N")["credits_used"], 8)
@@ -859,6 +885,9 @@ class TestMuseRelayAndWorkspaceSync(unittest.TestCase):
         self.assertEqual(up_job_n["job_id"], f"{job_id_n}_upscale")
         self.assertEqual(up_job_n["resolution"], "720p")
         up_pkt_n = json.loads(up_job_n["packet_json"])
+        self.assertEqual(up_pkt_n.get("flow_project_url"), "https://flow.google.com/project/proj-n")
+        self.assertNotIn("references", up_pkt_n)
+        self.assertEqual(up_pkt_n.get("source_clip"), "https://flow.google.com/project/proj-n")
         lint_up_n = preflight_lint.lint_packet(up_pkt_n)
         self.assertEqual(lint_up_n["verdict"], "PASS", lint_up_n["errors"])
 
